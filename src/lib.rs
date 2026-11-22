@@ -6,12 +6,15 @@ pub mod clients;
 pub mod config;
 pub(crate) mod crypto;
 pub mod discovery;
+pub mod gpu;
 pub mod healthcheck;
 pub mod rtsp;
 pub mod session;
 pub(crate) mod state;
 pub mod stats_socket;
 pub mod tls;
+#[cfg(feature = "ui")]
+pub mod ui;
 pub mod webserver;
 
 /// Reasons for initiating a global shutdown.

@@ -1,9 +1,11 @@
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_shutdown::ShutdownManager;
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::ShutdownReason;
+use crate::gpu::GpuContext;
 use crate::session::InitializedSession;
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
@@ -20,6 +22,48 @@ use crate::session::stream::video::VideoStreamContext;
 use crate::session::stream::video::{StatsSender, StreamEvent, StreamInfo};
 
 const SESSION_SHUTDOWN_TIMEOUT_SECS: u64 = 10;
+
+/// Where a session is in its lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionPhase {
+	/// Created; the compositor and application are not started yet.
+	Initialized,
+	/// The compositor and application run; the client has not started the streams yet.
+	Launched,
+	/// The streams run.
+	Active,
+}
+
+/// A snapshot of the current session.
+#[derive(Clone, Debug)]
+pub struct SessionStatus {
+	pub phase: SessionPhase,
+
+	/// The session's application and the parameters the client asked for.
+	pub context: SessionContext,
+
+	/// Certificate fingerprint of the client that launched the session, if known.
+	pub client: Option<String>,
+
+	/// When the session was initialized.
+	pub started: SystemTime,
+
+	/// The video stream as negotiated with the client, once it runs.
+	pub stream: Option<StreamInfo>,
+}
+
+/// The settings a session is created with. Changes apply to the next session.
+#[derive(Clone, Debug)]
+pub struct SessionSettings {
+	pub compositor: CompositorConfig,
+	pub video: VideoStreamConfig,
+	pub audio: AudioStreamConfig,
+	pub control: ControlStreamConfig,
+	/// Time in seconds since last ping after which the stream closes.
+	pub stream_timeout: u64,
+	/// Whether to inhibit system sleep while a session is active.
+	pub inhibit_sleep: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionShutdownReason {
@@ -50,6 +94,12 @@ pub enum SessionShutdownReason {
 struct SessionManagerInner {
 	/// Configuration for the compositor.
 	compositor_config: CompositorConfig,
+
+	/// The Vulkan objects every session shares (see `crate::gpu`).
+	gpu: GpuContext,
+
+	/// Names the sessions' systemd unit and PulseAudio socket directory.
+	session_name: String,
 
 	/// Configuration for the video stream.
 	video_config: VideoStreamConfig,
@@ -96,6 +146,12 @@ struct SessionManagerInner {
 	/// Starts the audio pipeline (used by bench / external callers).
 	audio_start: Option<StartSignal>,
 
+	/// Certificate fingerprint of the client that launched the current session, if known.
+	session_client: Option<String>,
+
+	/// When the current session was initialized.
+	session_started: Option<SystemTime>,
+
 	/// Shutdown manager for the entire application.
 	shutdown: ShutdownManager<ShutdownReason>,
 
@@ -121,6 +177,8 @@ impl SessionManagerInner {
 		self.audio_stream_context = None;
 		self.video_start = None;
 		self.audio_start = None;
+		self.session_client = None;
+		self.session_started = None;
 		self.stop = ShutdownManager::new();
 	}
 }
@@ -148,6 +206,13 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
+	/// `session_name` names the application's transient systemd unit
+	/// (`<session_name>-session.service`) and the PulseAudio socket directory
+	/// (`$XDG_RUNTIME_DIR/<session_name>/pulse`). The server uses `"moonshine"`.
+	/// Another session manager in the same user session, such as
+	/// `moonshine-bench`, needs a name of its own: starting a session stops a
+	/// leftover unit of the same name and replaces the socket, which would end
+	/// the server's session.
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
 		compositor_config: CompositorConfig,
@@ -157,6 +222,8 @@ impl SessionManager {
 		address: String,
 		stream_timeout: u64,
 		inhibit_sleep: bool,
+		session_name: &str,
+		gpu: GpuContext,
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let trigger_token = shutdown.trigger_shutdown_token(ShutdownReason::SessionManagerShutdown);
@@ -166,6 +233,8 @@ impl SessionManager {
 
 		let inner = SessionManagerInner {
 			compositor_config,
+			gpu,
+			session_name: session_name.to_string(),
 			video_config,
 			audio_config,
 			control_config,
@@ -181,6 +250,8 @@ impl SessionManager {
 			stop_watcher: None,
 			video_start: None,
 			audio_start: None,
+			session_client: None,
+			session_started: None,
 			shutdown: shutdown.clone(),
 			_trigger_token: trigger_token,
 			_delay_token: delay_token,
@@ -254,6 +325,43 @@ impl SessionManager {
 		}
 	}
 
+	/// A snapshot of the current session, if there is one.
+	pub async fn status(&self) -> Option<SessionStatus> {
+		let guard = self.inner.lock().await;
+		let session = guard.session.as_ref()?;
+		let phase = match session {
+			SessionState::Initialized(_) => SessionPhase::Initialized,
+			SessionState::Launched(_) => SessionPhase::Launched,
+			SessionState::Active(_) => SessionPhase::Active,
+		};
+		Some(SessionStatus {
+			phase,
+			context: session.context().clone(),
+			client: guard.session_client.clone(),
+			started: guard.session_started.unwrap_or_else(SystemTime::now),
+			stream: self.stats_tx.join().0,
+		})
+	}
+
+	/// Record which client launched the current session.
+	pub(crate) async fn set_session_client(&self, fingerprint: Option<String>) {
+		let mut guard = self.inner.lock().await;
+		if guard.session.is_some() {
+			guard.session_client = fingerprint;
+		}
+	}
+
+	/// Replace the settings that sessions are created with. A running session keeps its settings.
+	pub async fn update_settings(&self, settings: SessionSettings) {
+		let mut guard = self.inner.lock().await;
+		guard.compositor_config = settings.compositor;
+		guard.video_config = settings.video;
+		guard.audio_config = settings.audio;
+		guard.control_config = settings.control;
+		guard.stream_timeout = settings.stream_timeout;
+		guard.inhibit_sleep = settings.inhibit_sleep;
+	}
+
 	/// Get the current session context if there is an active session; otherwise return `None`.
 	pub async fn get_session_context(&self) -> Result<Option<SessionContext>, ()> {
 		let guard = self.inner.lock().await;
@@ -283,6 +391,8 @@ impl SessionManager {
 		context.keys = SessionKeys::Rx(rx);
 
 		let compositor_config = guard.compositor_config.clone();
+		let gpu = guard.gpu.clone();
+		let session_name = guard.session_name.clone();
 		let video_config = guard.video_config.clone();
 		let audio_config = guard.audio_config.clone();
 		let control_config = guard.control_config.clone();
@@ -296,11 +406,14 @@ impl SessionManager {
 			control_config,
 			address,
 			context,
+			session_name,
+			gpu,
 			stop,
 			stats_tx,
 		)
 		.await?;
 		guard.session = Some(SessionState::Initialized(session));
+		guard.session_started = Some(SystemTime::now());
 
 		spawn_session_watchdog(&self.inner, &mut guard);
 		tracing::info!("Session initialized successfully, waiting to be launched.");
@@ -365,6 +478,7 @@ impl SessionManager {
 				},
 				Some(SessionState::Initialized(session)) => {
 					guard.session = Some(SessionState::Initialized(session));
+					guard.session_started = Some(SystemTime::now());
 					tracing::warn!("StartSession rejected: session not yet launched");
 					return Err(());
 				},

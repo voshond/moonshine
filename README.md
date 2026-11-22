@@ -71,6 +71,7 @@ services.moonshine = {
     {
       title = "Steam";
       command = [ "/run/current-system/sw/bin/steam" "steam://open/bigpicture" ];
+      steam_integration = true;
     }
   ];
   # Opens the ports on these interfaces only; see Security below.
@@ -189,10 +190,46 @@ cargo run --release -- /path/to/config.toml
 A configuration file is created automatically if the path you provide doesn't exist.
 When using the AUR package, it defaults to `$XDG_CONFIG_HOME/moonshine/config.toml`.
 
+### Control panel
+
+Moonshine has a web control panel at http://localhost:47990 . With it you can:
+
+- See the stream that runs now, with live graphs of latency, bitrate and frame rate, and stop it.
+- See the health checks, and run them again.
+- Pair new devices with their PIN, and rename or unpair paired devices.
+- Add and edit applications and scanners, and hide scanned applications from clients.
+- Change settings. Each setting shows if it applies now, at the next stream, or after a restart.
+- Read the logs, and download a report for bug reports.
+
+The control panel writes its changes to `config.toml` and keeps your comments in place.
+By default, only this computer can open it. To open it from other devices, add their address range:
+
+```toml
+[ui]
+port = 47990
+allowed_networks = ["127.0.0.1/32", "::1/128", "192.168.1.0/24"]
+```
+
+The control panel only answers to an IP address, `localhost` or this computer's name. To open it through a reverse proxy at another name, add that name to `allowed_hosts`, and add the address of the proxy to `allowed_networks`:
+
+```toml
+[ui]
+allowed_networks = ["127.0.0.1/32", "::1/128", "100.64.0.0/10"]
+allowed_hosts = ["moonshine.example.com"]
+```
+
+The control panel then sees the address of the proxy, not the address of the browser. So anyone who can reach the proxy can open the control panel. Put authentication on the proxy, or only make it reachable from networks you trust.
+
+> [!WARNING]
+> Anyone who can open the control panel can add applications, which run commands as your user. Only add address ranges that you trust. The control panel has no password.
+
+Set `enabled = false` in the `[ui]` table to turn the control panel off.
+
 ### Pairing with a client
 
 When you connect with Moonlight for the first time, it will show a PIN.
-A notification will appear on the host that you can click to open the pairing page, or you can visit it manually at http://localhost:47989/pin .
+Type it on the Clients page of the [control panel](#control-panel).
+A notification will also appear on the host that you can click to open the pairing page, or you can visit it manually at http://localhost:47989/pin .
 
 You can also pair from the command line:
 
@@ -215,8 +252,9 @@ steam_integration = true
 - `title`: The name shown in Moonlight.
 - `boxart` (optional): Path to a cover image.
 - `command`: The command to run. First entry is the executable, the rest are arguments.
+- `working_directory` (optional): The directory to start the application in, for example a game that loads its data from the directory it runs in. `~` and environment variables are expanded, and the directory has to exist. The `pre_command` and `post_command` commands run there too. Defaults to your home directory.
 - `pre_command` (optional): Commands to run before launching the application. Each entry is a separate command, executed in order. Runs synchronously — the session waits for all to finish.
-- `steam_integration` (optional): Steam integration, as gamescope's `-e`; off by default. Turn it on for Steam (Big Picture), so its overlay and focus work. With it on, only Steam and Steam game windows can take focus, so leave it off for anything launched directly. Games from the Steam application scanner have it on.
+- `steam_integration` (optional): Steam integration, as gamescope's `-e`; off by default. Turn it on for Steam (Big Picture), so its overlay and focus work. With it on, only Steam and Steam game windows can take focus, so leave it off for anything launched directly. With it off, Steam acts as on a desktop: its power menu has "Exit Big Picture Mode", not "Switch to Desktop". Games from the Steam application scanner have it on.
 - `post_command` (optional): Commands to run after the streaming session ends. Each entry is a separate command, executed in order. Runs synchronously — the server waits for all to finish.
 
 Example:
@@ -324,6 +362,34 @@ The default data directory is the first of `~/.local/share/bottles` and `~/.var/
 You can override it with the `data_dir` option.
 
 Box art is automatically loaded from Bottles' grid images when available, falling back to the program's icon.
+
+**Faugus scanner** — finds the games in your [Faugus Launcher](https://github.com/Faugus/faugus-launcher) library:
+
+```toml
+[[application_scanner]]
+type = "faugus"
+command = ["faugus-launcher", "--game", "{game_id}"]
+```
+
+`{game_id}` is the game's Faugus id.
+Each game starts in the folder holding its executable (its `working_directory`), as it does when launched from Faugus' window: `faugus-launcher --game` on its own keeps the caller's directory, and some games quit right away when started anywhere else.
+Hidden games are skipped unless you set `include_hidden = true`, and so are games using Faugus' Steam runner, which hands the game to Steam and exits shortly after; the Steam scanner launches those.
+Box art is automatically loaded from the game's cover in Faugus when available, falling back to its banner and then its icon.
+
+If you installed Faugus from Flathub, launch it through Flatpak, with the same `dbus-run-session` prefix as for Heroic:
+
+```toml
+[[application_scanner]]
+type = "faugus"
+command = [
+  "dbus-run-session", "--",
+  "flatpak", "run", "--command=/app/bin/faugus-launcher", "io.github.Faugus.faugus-launcher",
+  "--game", "{game_id}",
+]
+```
+
+The default data directory is the first of `~/.local/share/faugus-launcher` and `~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher` that contains a `games.json`, followed by the same under `~/.config` and `~/.var/app/io.github.Faugus.faugus-launcher/config`, where older Faugus releases kept their library.
+You can override it with the `data_dir` option.
 
 ## Tips & Tricks
 

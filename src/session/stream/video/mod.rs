@@ -5,6 +5,7 @@ use async_shutdown::ShutdownManager;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch};
 
+use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
 use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
@@ -69,6 +70,25 @@ pub struct VideoStreamConfig {
 	/// `net.core.wmem_max`.
 	#[serde(default)]
 	pub send_buffer_size: usize,
+
+	/// How the encoder holds the stream to its bitrate.
+	#[serde(default)]
+	pub rate_control: RateControlMode,
+}
+
+/// How the encoder holds the stream to its bitrate. Either way, no frame goes
+/// over the per-frame budget (bitrate / frame rate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RateControlMode {
+	/// Constant bitrate. Some drivers (RADV) pad frames that need fewer bits
+	/// with filler data up to the budget.
+	#[default]
+	Cbr,
+	/// Variable bitrate capped at the bitrate: frames that need fewer bits are
+	/// sent at their size, without filler. Needs a driver that supports VBR
+	/// encoding.
+	Vbr,
 }
 
 /// Smallest accepted packet size. Lower values would leave almost no room for
@@ -115,6 +135,7 @@ impl Default for VideoStreamConfig {
 			log_frame_spikes: false,
 			max_packet_size: 0,
 			send_buffer_size: 0,
+			rate_control: RateControlMode::default(),
 		}
 	}
 }
@@ -482,6 +503,7 @@ impl VideoStreamHandle {
 pub(crate) struct VideoStream {
 	socket: UdpGsoSocket,
 	frames: CompositorFrames,
+	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: StatsSender,
 }
@@ -491,6 +513,7 @@ impl VideoStream {
 		config: VideoStreamConfig,
 		address: String,
 		frames: CompositorFrames,
+		gpu: GpuContext,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
 		stats_tx: StatsSender,
@@ -509,6 +532,7 @@ impl VideoStream {
 		Ok(Self {
 			socket,
 			frames,
+			gpu,
 			hdr_metadata_tx,
 			stats_tx,
 		})
@@ -525,6 +549,7 @@ impl VideoStream {
 		let Self {
 			socket,
 			frames,
+			gpu,
 			hdr_metadata_tx,
 			stats_tx,
 		} = self;
@@ -573,6 +598,7 @@ impl VideoStream {
 		// Spawn pipeline thread — gated behind start.
 		VideoPipeline::new(
 			frames,
+			gpu,
 			config,
 			context,
 			keys_rx,

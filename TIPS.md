@@ -41,6 +41,24 @@ Steam is single-instance per user, so when Moonshine launches Steam inside its o
 The result is that Big Picture opens on the host's physical desktop and the streaming session fails (Moonlight sees a 503 error).
 Note that this closes your desktop Steam session when a stream starts.
 
+### Lutris
+
+Lutris is single-instance too ([#233](https://github.com/hgaiser/moonshine/issues/233)): while Lutris is open on the desktop, a `lutris:rungame/...` launch from Moonshine goes to the desktop instance, and the game starts on the host's desktop, outside the stream.
+Lutris has no command to quit, so stop its process before the stream starts:
+
+```toml
+[[application_scanner]]
+type = "lutris"
+command = ["/usr/bin/lutris", "lutris:rungame/{slug}"]
+pre_command = [
+    ["/usr/bin/bash", "-c", "pkill -f 'python[^ ]* [^ ]*bin/[l]utris'; for i in $(seq 1 30); do ! pgrep -f 'python[^ ]* [^ ]*bin/[l]utris' >/dev/null && break; sleep 1; done"],
+]
+```
+
+The same `pre_command` works on a single `[[application]]` that runs a Lutris game.
+Lutris runs as `python3 /usr/bin/lutris` (or `/app/bin/lutris` in the Flatpak), so its process is named `python3`, and `pgrep -x lutris` does not find it.
+The pattern matches the Python interpreter followed by the Lutris script; the `[l]` keeps it from matching the `bash -c` command that contains it.
+
 ## Prevent the host from suspending while streaming
 
 ### How to
@@ -92,7 +110,17 @@ If the daemon is not installed or not running, `gamemoderun` simply launches the
 
 ### How to
 
-Set the game's Steam launch option (or the app's `command`) to wrap the game in Gamescope, using the client's resolution from the environment:
+Set the game's Steam launch option to:
+
+```
+moonshine-gamescope -- %command%
+```
+
+`moonshine-gamescope` ships with Moonshine. In a stream, it runs the game in fullscreen Gamescope at the client's resolution and frame rate. Outside a stream, it runs the game as it is, so the same launch option also works on the desktop. Extra Gamescope arguments go before the `--`, for example `moonshine-gamescope --hdr-enabled -- %command%`. For an app's `command`, use `["moonshine-gamescope", "--", "/path/to/game"]`.
+
+If the command is not found, use its full path: `/usr/bin/moonshine-gamescope` for the packages, or `/opt/moonshine/bin/moonshine-gamescope` for the tarball install.
+
+The wrapper runs this command, which you can also write out yourself to change it:
 
 ```
 /usr/bin/gamescope -f -W "$MOONSHINE_CLIENT_WIDTH" -H "$MOONSHINE_CLIENT_HEIGHT" -w "$MOONSHINE_CLIENT_WIDTH" -h "$MOONSHINE_CLIENT_HEIGHT" -r "$MOONSHINE_CLIENT_FRAMERATE" -- %command%
@@ -114,7 +142,9 @@ Moonshine sets `MOONSHINE_CLIENT_WIDTH`, `MOONSHINE_CLIENT_HEIGHT` and `MOONSHIN
 
 Wrapping the game in Gamescope can also work around focus or rendering issues: Gamescope provides its own Wayland/X11 surfaces and input handling, so games that misbehave under Moonshine's compositor directly (unfocused windows, scaling artifacts, etc.) often behave correctly when run inside it.
 
-Note that these environment variables are only set when the app is launched by Moonshine, so fall back to defaults (e.g. `${MOONSHINE_CLIENT_WIDTH:-2560}`) if you also run the same command outside a stream.
+Note that these environment variables are only set when the app is launched by Moonshine, so fall back to defaults (e.g. `${MOONSHINE_CLIENT_WIDTH:-2560}`) if you also run a written-out command outside a stream.
+
+In our tests on NVIDIA, X11 games (which includes Proton games) show inside Gamescope, but a native Wayland Vulkan client (`vkcube --wsi wayland`) did not.
 
 ## Run Flatpak Steam inside Moonshine's compositor
 
@@ -190,6 +220,7 @@ Add the desktop environment as a regular application. For example, to stream a f
 [[application]]
 title = "COSMIC Desktop"
 command = ["/usr/bin/start-cosmic"]
+env = { COSMIC_BACKEND = "winit" }
 ```
 
 ### Details
@@ -197,6 +228,8 @@ command = ["/usr/bin/start-cosmic"]
 Launching a desktop environment as an application turns the stream into a full remote desktop: the compositor boots inside Moonshine's headless compositor, and you use the desktop's own keybindings to launch programs. Other compositors work the same way, e.g. `["/usr/bin/sway"]`.
 
 Leave Steam integration off (the default) for a desktop: with `steam_integration = true`, only Steam and Steam game windows get focus and keyboard input.
+
+Run a nested compositor as a Wayland client, not as an X11 client. Moonshine's compositor gives a Wayland window the stream's resolution, but it keeps an X11 window at the size the window asks for and scales it to the stream, as it does for games. COSMIC's compositor uses its X11 backend when `DISPLAY` is set, and its X11 window asks for 1280x800, so the desktop stays at 1280x800 whatever the stream's resolution. `COSMIC_BACKEND = "winit"` makes it use its Wayland backend instead.
 
 ## Debug a failing application
 

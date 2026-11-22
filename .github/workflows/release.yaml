@@ -70,14 +70,14 @@ jobs:
            ./dist/moonshine-modules.conf ./dist/moonshine-sysusers.conf \
            ./dist/moonshine@.service \
            ./dist/moonshine-atomic-update.conf "$STAGE/share/moonshine/"
-        cp ./dist/moonshine-install.sh "$STAGE/bin/"
+        cp ./dist/moonshine-install.sh ./dist/moonshine-gamescope "$STAGE/bin/"
         cp README.md LICENSE "$STAGE/"
         tar --zstd -cf "./moonshine-${{ steps.tag.outputs.tag }}-linux-amd64.tar.zst" \
           -C "$RUNNER_TEMP" moonshine
 
     - name: Install nfpm
       run: |
-        curl -sSfL "https://github.com/goreleaser/nfpm/releases/latest/download/nfpm_2.47.0_Linux_x86_64.tar.gz" \
+        curl -sSfL "https://github.com/goreleaser/nfpm/releases/download/v2.47.0/nfpm_2.47.0_Linux_x86_64.tar.gz" \
           -o /tmp/nfpm.tar.gz
         tar xzf /tmp/nfpm.tar.gz -C /usr/local/bin nfpm
         nfpm --version

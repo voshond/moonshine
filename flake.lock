@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "ferriscope": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795249987,
+        "narHash": "sha256-f0yhxc3kNgnx2Iklrb+vNoGXS3WIzJEyOkxQjkAQ1Qw=",
+        "owner": "hgaiser",
+        "repo": "ferriscope",
+        "rev": "f8e2665193e2c38efb7f5dbc7ebc4fa9954338ef",
+        "type": "github"
+      },
+      "original": {
+        "owner": "hgaiser",
+        "ref": "v0.2.2",
+        "repo": "ferriscope",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1793110635,
@@ -18,6 +35,7 @@
     },
     "root": {
       "inputs": {
+        "ferriscope": "ferriscope",
         "nixpkgs": "nixpkgs"
       }
     }

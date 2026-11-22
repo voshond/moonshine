@@ -4,6 +4,10 @@ use std::{
 	net::{IpAddr, SocketAddr, ToSocketAddrs},
 	path::PathBuf,
 	str::FromStr,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 };
 
 use async_shutdown::ShutdownManager;
@@ -25,12 +29,9 @@ use tokio::net::TcpListener;
 
 use crate::{
 	ShutdownReason,
-	app_scanner::{ApplicationManager, ApplicationScannerConfig},
+	app_scanner::ApplicationManager,
 	clients::ClientManager,
-	session::{
-		APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, application::ApplicationConfig,
-		manager::SessionManager,
-	},
+	session::{APP_LAUNCH_HTTP_TIMEOUT_SECS, SessionContext, SessionKeyData, SessionKeys, manager::SessionManager},
 	tls::TlsAcceptor,
 };
 
@@ -85,6 +86,7 @@ pub struct Webserver {
 	name: String,
 	rtsp_port: u16,
 	webserver_config: WebserverConfig,
+	pairing_enabled: Arc<AtomicBool>,
 	application_manager: ApplicationManager,
 	unique_id: String,
 	client_manager: ClientManager,
@@ -103,8 +105,7 @@ impl Webserver {
 		address: String,
 		rtsp_port: u16,
 		webserver_config: WebserverConfig,
-		applications: Vec<ApplicationConfig>,
-		application_scanners: Vec<ApplicationScannerConfig>,
+		application_manager: ApplicationManager,
 		supported_codecs: u32,
 		hdr_supported: bool,
 		unique_id: String,
@@ -117,8 +118,9 @@ impl Webserver {
 		let server = Self {
 			name,
 			rtsp_port,
+			pairing_enabled: Arc::new(AtomicBool::new(webserver_config.enable_pairing)),
 			webserver_config,
-			application_manager: ApplicationManager::new(applications, application_scanners),
+			application_manager,
 			unique_id,
 			client_manager,
 			session_manager,
@@ -240,10 +242,10 @@ impl Webserver {
 						shutdown.wrap_trigger_shutdown(ShutdownReason::HttpsShutdown, async move {
 							let listener = bind_listener(https_address)
 								.map_err(|e| tracing::error!("Failed to bind to address '{:?}': {e}", https_address))?;
-							let acceptor = TlsAcceptor::from_config(
+							let acceptor = std::sync::Arc::new(TlsAcceptor::from_config(
 								server.webserver_config.certificate.clone(),
 								server.webserver_config.private_key.clone(),
-							)?;
+							)?);
 
 							tracing::debug!("HTTPS server listening for connections on {https_address}");
 							loop {
@@ -253,32 +255,43 @@ impl Webserver {
 									.map_err(|e| tracing::error!("Failed to accept connection: {e}"))?;
 								tracing::trace!("Accepted TLS connection from {address}.");
 
-								let address = connection.local_addr().ok().map(unmap_v4_mapped);
-								let mac_address = if let Some(address) = address {
-									get_mac_address(address.ip()).unwrap_or(None)
-								} else {
-									None
-								};
-
-								let connection = match acceptor.accept(connection).await {
-									Ok(connection) => connection,
-									Err(()) => continue,
-								};
-
-								// Extract peer certificate fingerprint from TLS connection for mTLS verification.
-								let peer_cert_fingerprint = connection
-									.get_ref()
-									.1
-									.peer_certificates()
-									.and_then(|certs| certs.first())
-									.map(|cert| hex::encode(Sha256::digest(cert.as_ref())));
-
-								let io = TokioIo::new(connection);
-
+								// Handshake in the connection's own task, so one stalled client can't block the listener.
 								tokio::spawn({
 									let server = server.clone();
 									let shutdown = server.shutdown.clone();
+									let acceptor = acceptor.clone();
 									async move {
+										let address = connection.local_addr().ok().map(unmap_v4_mapped);
+										let mac_address = if let Some(address) = address {
+											get_mac_address(address.ip()).unwrap_or(None)
+										} else {
+											None
+										};
+
+										let connection = match tokio::time::timeout(
+											std::time::Duration::from_secs(10),
+											acceptor.accept(connection),
+										)
+										.await
+										{
+											Ok(Ok(connection)) => connection,
+											Ok(Err(())) => return,
+											Err(_) => {
+												tracing::debug!("TLS handshake timed out.");
+												return;
+											},
+										};
+
+										// Extract peer certificate fingerprint from TLS connection for mTLS verification.
+										let peer_cert_fingerprint = connection
+											.get_ref()
+											.1
+											.peer_certificates()
+											.and_then(|certs| certs.first())
+											.map(|cert| hex::encode(Sha256::digest(cert.as_ref())));
+
+										let io = TokioIo::new(connection);
+
 										let _ = shutdown
 											.wrap_cancel(async move {
 												let _ = hyper::server::conn::http1::Builder::new()
@@ -315,6 +328,16 @@ impl Webserver {
 		Ok(server)
 	}
 
+	/// Whether new clients can pair.
+	pub fn pairing_enabled(&self) -> bool {
+		self.pairing_enabled.load(Ordering::Relaxed)
+	}
+
+	/// Allow or refuse new clients to pair. Paired clients are not affected.
+	pub fn set_pairing_enabled(&self, enabled: bool) {
+		self.pairing_enabled.store(enabled, Ordering::Relaxed);
+	}
+
 	async fn serve(
 		&self,
 		request: Request<hyper::body::Incoming>,
@@ -333,7 +356,10 @@ impl Webserver {
 
 		let response = if https {
 			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/serverinfo") => {
+					self.server_info(local_address, mac_address, https, &peer_cert_fingerprint)
+						.await
+				},
 				(&Method::GET, "/applist") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
@@ -347,7 +373,7 @@ impl Webserver {
 					self.app_asset(params)
 				},
 				(&Method::GET, "/pair") => {
-					if !self.webserver_config.enable_pairing {
+					if !self.pairing_enabled() {
 						tracing::warn!("Pairing is disabled in configuration.");
 						return Ok(bad_request("Pairing is disabled.".to_string()));
 					}
@@ -367,7 +393,7 @@ impl Webserver {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
 						return Ok(resp);
 					}
-					self.launch(params, local_address).await
+					self.launch(params, local_address, peer_cert_fingerprint).await
 				},
 				(&Method::GET, "/resume") => {
 					if let Some(resp) = self.verify_paired_client(&peer_cert_fingerprint) {
@@ -388,9 +414,12 @@ impl Webserver {
 			}
 		} else {
 			match (request.method(), request.uri().path()) {
-				(&Method::GET, "/serverinfo") => self.server_info(params, local_address, mac_address, https).await,
+				(&Method::GET, "/serverinfo") => {
+					self.server_info(local_address, mac_address, https, &peer_cert_fingerprint)
+						.await
+				},
 				(&Method::GET, "/pair") => {
-					if !self.webserver_config.enable_pairing {
+					if !self.pairing_enabled() {
 						tracing::warn!("Pairing is disabled in configuration.");
 						return Ok(bad_request("Pairing is disabled.".to_string()));
 					}
@@ -406,13 +435,13 @@ impl Webserver {
 					.await
 				},
 				(&Method::GET, "/pin") => {
-					if !self.webserver_config.enable_pairing {
+					if !self.pairing_enabled() {
 						return Ok(bad_request("Pairing is disabled.".to_string()));
 					}
 					self.pin(params)
 				},
 				(&Method::POST, "/submit-pin") => {
-					if !self.webserver_config.enable_pairing {
+					if !self.pairing_enabled() {
 						return Ok(bad_request("Pairing is disabled.".to_string()));
 					}
 					self.submit_pin(request).await
@@ -545,10 +574,10 @@ impl Webserver {
 
 	async fn server_info(
 		&self,
-		params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
 		mac_address: Option<String>,
 		https: bool,
+		peer_cert_fingerprint: &Option<String>,
 	) -> Response<Full<Bytes>> {
 		let session_context = match self.session_manager.get_session_context().await {
 			Ok(session_context) => session_context,
@@ -559,14 +588,12 @@ impl Webserver {
 			},
 		};
 
-		// Seems we should only say we paired when using HTTPS.
-		let paired = if https {
-			match params.get("uniqueid") {
-				Some(unique_id) if self.client_manager.is_paired(unique_id.clone()).unwrap_or(false) => "1",
-				Some(_) | None => "0",
-			}
-		} else {
-			"0"
+		// Only HTTPS carries the client certificate, which is what pairing
+		// registers. The `uniqueid` parameter is not unique: Moonlight clients
+		// share a default one, so keying on it reports a new device as paired.
+		let paired = match peer_cert_fingerprint {
+			Some(fingerprint) if https && self.client_manager.is_cert_paired(fingerprint).unwrap_or(false) => "1",
+			_ => "0",
 		};
 
 		let local_ip = local_address.map(|addr| addr.ip().to_string()).unwrap_or_default();
@@ -692,6 +719,7 @@ impl Webserver {
 		&self,
 		mut params: HashMap<String, String>,
 		local_address: Option<SocketAddr>,
+		peer_cert_fingerprint: Option<String>,
 	) -> Response<Full<Bytes>> {
 		let application_id = match params.remove("appid") {
 			Some(application_id) => application_id,
@@ -823,6 +851,7 @@ impl Webserver {
 		if initialize_result.is_err() {
 			return xml_error(400, "Failed to start session");
 		}
+		self.session_manager.set_session_client(peer_cert_fingerprint).await;
 
 		match tokio::time::timeout(
 			std::time::Duration::from_secs(APP_LAUNCH_HTTP_TIMEOUT_SECS),
@@ -967,7 +996,10 @@ impl Webserver {
 	fn verify_paired_client(&self, peer_cert_fingerprint: &Option<String>) -> Option<Response<Full<Bytes>>> {
 		match peer_cert_fingerprint {
 			Some(fingerprint) => match self.client_manager.is_cert_paired(fingerprint) {
-				Ok(true) => None,
+				Ok(true) => {
+					self.client_manager.record_seen(fingerprint);
+					None
+				},
 				Ok(false) => {
 					tracing::warn!("Client certificate not recognized (fingerprint: {fingerprint})");
 					Some(unauthorized("Client certificate is not from a paired client."))

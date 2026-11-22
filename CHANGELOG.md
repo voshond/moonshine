@@ -7,13 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.19.0] - 21-11-2026
+
+### Added
+
+- Add `moonshine-gamescope`, to run a game in gamescope at the client's resolution. (@BigDiaB)
+- Use the host's keyboard layout when none is configured.
+
 ### Changed
 
-- Update pixelforge to its single `Encoder::submit` API. The encoder converts each frame itself and its copy no longer waits on the CPU, which lowers capture-to-send latency by about 0.2 to 0.9 ms. A colour or format change of the captured frames reconfigures the encoder in one step.
+- Update pixelforge to 0.13.0. (#276, @porkloin)
 
 ### Fixed
 
+- Answer each frame loss once, not again each time the client reports it before the answer reaches it.
+- Send the frame that recovers from a reference frame invalidation as frame type 5. The client drops every frame until it gets one, so each invalidation ended in an IDR.
+- Re-send the last frame when the screen doesn't change and the client waits for a recovery frame, as for an IDR, or for the IDR sent when the encoder can't recover from an invalidation.
+- Hold 150 ms of reference frames (4 to 16) when the client leaves the count to the host, as Moonlight does when its decoder can recover from an invalidation, and predict from one of them. With the single reference held before, every invalidation fell back to an IDR.
+- Hide the small tray window that Wine shows at the top-left in some games, such as Ubisoft games, which could also take the mouse focus from the game, by updating ferriscope to v0.2.1. (#277)
+- Show a game that a Steam launch option wraps, such as `moonshine-gamescope %command%`, instead of Steam's loading screen, by updating ferriscope to v0.2.2.
+- Report the pair status from the client certificate.
+- Keep one Vulkan instance per process for all sessions.
+- Give `moonshine-bench` its own unit, PulseAudio socket and video port.
+
+## [v0.18.0] - 17-11-2026
+
+### Added
+
+- Add a web control panel at http://localhost:47990, in the new `moonshine-ui` crate. It shows the stream with live graphs, the health checks and the logs, pairs and manages devices, edits applications, scanners and settings in `config.toml`, and restarts Moonshine. Configure it in the new `[ui]` table; by default only this computer can open it. To open it through a reverse proxy, list its name in `allowed_hosts`.
+- Add `hidden_applications` to hide scanned applications from clients.
+- Add a `working_directory` option to applications, the directory the application starts in. (#264)
+- Add a Faugus Launcher application scanner. Games start in the folder holding their executable, as they do from Faugus' own window. (#264, @istvnurbn)
+- Add `--output json` to `moonshine-bench`: one machine-readable result on stdout, with a format `version`, for single runs and the matrix, also for runs that fail. (#260, @repparw)
+
+### Changed
+
+- Log `moonshine-bench` to stderr, so stdout holds only the result. (#260)
+
+### Fixed
+
+- Give the default Steam application Steam integration, so its overlay and focus work.
+- Hide the gamescope session from Steam when Steam integration is off, so Steam acts as on a desktop: its power menu has "Exit Big Picture Mode", not "Switch to Desktop".
+- Fix the stream freezing at the first pen or stylus contact from a client, by updating ferriscope-smithay to v0.7.3.
+- Fix cursors of Wayland applications, such as a nested COSMIC, being drawn in pieces, by updating ferriscope-smithay to v0.7.3.
+
+## [v0.17.2] - 15-11-2026
+
+### Fixed
+
+- Restore the HEVC encode latency by updating pixelforge to v0.12.1. v0.17.1 encoded HEVC about ten times slower on NVIDIA (about 11 ms instead of 1 ms per 1080p frame), which raised the host processing latency.
+
+## [v0.17.1] - 15-11-2026
+
+### Added
+
+- Add a Bottles application scanner. (#219, @evertonstz)
+- Add `env` to applications and scanners.
+- Add `stream.video.rate_control`; `"vbr"` stops RADV padding frames with filler data. (#271, @porkloin)
+- Add `stream.video.send_buffer_size`. (#243, @skewballfox)
+- Stream per-frame video statistics on a local socket. (#257, @porkloin)
+
+### Changed
+
+- Replace the built-in compositor with ferriscope and its Vulkan compute renderer. (#236)
+- Encode through pixelforge's `Encoder::submit` API, lowering capture-to-send latency by 0.2 to 0.9 ms. (#258)
+- Rescan applications on every app list request, only when their source changed. (#222, @scottjab)
+- Replace dasp with rubato for audio resampling. (#221, @karimElmougi)
+
+### Fixed
+
+- Match FEC parity to the advertised percentage and split frames evenly across FEC blocks. (#241, @lutyjj)
+- Stamp frames with their capture time. (#230, @lutyjj)
+- Fall back to inode comparison when `kcmp(2)` is blocked. (#238, @skewballfox)
+- Reset a resumed stream once the client's new address is known, and drop stale frames. (#216, @urwrstkn8mare)
+- Only advertise codec modes the GPU can encode.
+- Validate the client's bitrate, frame rate and video packet size, and bound incomplete RTSP requests. (#252, #255, #256, @repparw)
+- Align audio RTP timestamps with the negotiated packet duration. (#261, @repparw)
+- Do the TLS handshake per connection, with a timeout. (#266, @leierx)
+- Ignore unit removal notifications during a systemd reload. (#231, @repparw)
 - Re-encode the last frame, not the one before it, for an IDR request while no new frame arrives.
+- Fix the Nix build and module. (#224, #242, #249, #262, #272, @scottjab, @keenanweaver, @hazel-ocean)
+- Build the WSI layer from ferriscope's git tag, since the crates.io package does not include it.
 
 ## [v0.16.1] - 13-09-2026
 
