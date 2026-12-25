@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Run several instances on one computer: `state_file` and `session_name` give each its own host id, pairings and session. See [TIPS.md](TIPS.md#run-several-instances-on-one-computer).
+
 ## [v0.23.0] - 24-12-2026
 
 ### Added

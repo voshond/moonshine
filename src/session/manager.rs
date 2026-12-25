@@ -305,7 +305,8 @@ pub struct SessionManager {
 impl SessionManager {
 	/// `session_name` names the application's transient systemd unit
 	/// (`<session_name>-session.service`) and the folder of the session's PipeWire
-	/// (`$XDG_RUNTIME_DIR/<session_name>`). The server uses `"moonshine"`.
+	/// (`$XDG_RUNTIME_DIR/<session_name>`). The server uses `session_name` of its
+	/// configuration.
 	/// Another session manager in the same user session, such as
 	/// `moonshine-bench`, needs a name of its own: starting a session stops a
 	/// leftover unit of the same name and replaces the socket, which would end

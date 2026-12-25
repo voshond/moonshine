@@ -186,6 +186,7 @@ impl Webserver {
 		shutdown: ShutdownManager<ShutdownReason>,
 	) -> Result<Self, ()> {
 		let doctor = doctor::Doctor::spawn(&session_manager);
+		let hub = hub::Hub::at(Some(client_manager.persistent_state().sibling("hub.json")));
 		let server = Self {
 			name,
 			rtsp_port,
@@ -202,7 +203,7 @@ impl Webserver {
 			hardware_metrics: Arc::default(),
 			files: Arc::new(files::FileTransfer::new(files)),
 			audio_revision: Default::default(),
-			hub: Arc::new(hub::Hub::new()),
+			hub: Arc::new(hub),
 			headphones_next: Default::default(),
 			doctor,
 			pace_probes: Default::default(),

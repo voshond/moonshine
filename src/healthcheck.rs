@@ -1304,8 +1304,9 @@ fn check_dirs(report: &mut HealthReport, config: &Config) {
 	};
 
 	// Check state directory
-	let state_dir = dirs::data_dir()
-		.map(|d| d.join("moonshine"))
+	let state_dir = config
+		.state_file_path()
+		.and_then(|file| file.parent().map(PathBuf::from))
 		.unwrap_or_else(|| PathBuf::from("/var/lib/moonshine"));
 	check_dir(&state_dir, "State dir", &mut failed);
 

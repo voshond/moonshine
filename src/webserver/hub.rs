@@ -112,11 +112,6 @@ pub struct Cover {
 }
 
 impl Hub {
-	/// The profiles in `hub.json` in Moonshine's data folder.
-	pub fn new() -> Self {
-		Self::at(dirs::data_dir().map(|dir| dir.join("moonshine").join("hub.json")))
-	}
-
 	/// The profiles in the file at `path`.
 	pub fn at(path: Option<PathBuf>) -> Self {
 		let store = path
