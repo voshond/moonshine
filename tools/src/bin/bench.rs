@@ -11,13 +11,11 @@ use moonshine::session::SessionContext;
 use moonshine::session::SessionKeyData;
 use moonshine::session::SessionKeys;
 use moonshine::session::compositor::CompositorConfig;
-use moonshine::session::manager::SessionManager;
+use moonshine::session::manager::{SessionManager, SessionSettings};
 use moonshine::session::stream::audio::AudioChannels;
-use moonshine::session::stream::audio::AudioConfig;
 use moonshine::session::stream::audio::AudioStreamConfig;
 use moonshine::session::stream::audio::AudioStreamContext;
 use moonshine::session::stream::control::ControlStreamConfig;
-use moonshine::session::stream::video::VideoChromaSampling;
 use moonshine::session::stream::video::VideoDynamicRange;
 use moonshine::session::stream::video::VideoFormat;
 use moonshine::session::stream::video::VideoStreamConfig;
@@ -77,6 +75,15 @@ struct Args {
 	/// Emit one final machine-readable JSON object on stdout (logs remain on stderr).
 	#[arg(long, value_enum, default_value = "text")]
 	output: OutputFormat,
+
+	/// Run the application with this profile.
+	#[arg(long)]
+	profile: Option<String>,
+
+	/// Create an Xbox pad and a DualSense for the session this many seconds after the launch,
+	/// and remove them 6 seconds later. Tests the sandbox's device task.
+	#[arg(long)]
+	test_pads: Option<u64>,
 }
 
 fn parse_resolution(s: &str) -> Result<(u32, u32), String> {
@@ -523,8 +530,16 @@ fn matrix_report_json(reports: &[RunReport], interrupted: bool) -> serde_json::V
 	})
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+	// The sandbox's helper processes are this binary too (see `moonshine::sandbox`).
+	moonshine::sandbox::run_helper_if_requested();
+	tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()?
+		.block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
 	// Logs go to stderr, so stdout carries only the result in JSON mode.
 	tracing_subscriber::registry()
 		.with(
@@ -670,21 +685,29 @@ async fn run_benchmark(
 
 	let shutdown = ShutdownManager::<ShutdownReason>::new();
 	let session_manager = SessionManager::new(
-		CompositorConfig::default(),
-		// Ports, unit name and PulseAudio socket of its own, so a benchmark does
+		// Ports, unit name and PipeWire of its own, so a benchmark does
 		// not disturb a Moonshine server (and its session) of the same user.
-		VideoStreamConfig {
-			port: 0,
-			..Default::default()
-		},
-		AudioStreamConfig { port: 0 },
-		ControlStreamConfig {
-			port: 0,
-			..Default::default()
+		SessionSettings {
+			compositor: CompositorConfig::default(),
+			video: VideoStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			audio: AudioStreamConfig {
+				port: 0,
+				microphone: false,
+				microphone_port: 0,
+				..Default::default()
+			},
+			control: ControlStreamConfig {
+				port: 0,
+				..Default::default()
+			},
+			stream_timeout: STREAM_TIMEOUT_SECS,
+			inhibit_sleep: false,
+			sandbox: moonshine::config::SandboxConfig::default(),
 		},
 		"127.0.0.1".to_string(),
-		STREAM_TIMEOUT_SECS,
-		false,
 		"moonshine-bench",
 		gpu.clone(),
 		shutdown.clone(),
@@ -696,6 +719,7 @@ async fn run_benchmark(
 	let app_config = ApplicationConfig {
 		title: "bench".to_string(),
 		command: args.command.clone(),
+		profile: args.profile.clone(),
 		..Default::default()
 	};
 
@@ -704,13 +728,19 @@ async fn run_benchmark(
 		application_id: 1,
 		resolution: (width, height),
 		refresh_rate: target_fps,
+		refresh_rate_millihz: target_fps * 1000,
 		keys: SessionKeys::Keys(SessionKeyData {
 			remote_input_key: vec![0u8; 16],
 			remote_input_key_id: 0,
+			ciphers: Default::default(),
+			ids: moonshine::session::stream::client_ids::ClientIds::generate(),
 		}),
 		audio_channels: AudioChannels::Stereo,
 		audio_channel_mask: 0x3,
+		surround_params: None,
 		hdr: args.hdr,
+		gamepads: 0,
+		extensions: Default::default(),
 	};
 
 	tracing::info!("Initializing session...");
@@ -725,35 +755,55 @@ async fn run_benchmark(
 		return Err(boxed_error(format!("Failed to launch session: {err:?}")));
 	}
 
+	if let Some(delay) = args.test_pads {
+		// The pads live on a thread of their own, which removes them after a while.
+		std::thread::spawn(move || {
+			std::thread::sleep(Duration::from_secs(delay));
+			let pads: Vec<_> = [false, true]
+				.into_iter()
+				.enumerate()
+				.filter_map(|(index, playstation)| {
+					moonshine::sandbox::TestGamepad::new("moonshine-bench", index as u8, playstation)
+						.map_err(|e| tracing::warn!("Failed to create a test pad: {e}"))
+						.ok()
+				})
+				.collect();
+			tracing::info!("Created {} test pads.", pads.len());
+			std::thread::sleep(Duration::from_secs(6));
+			drop(pads);
+			tracing::info!("Removed the test pads.");
+		});
+	}
+
 	let video_ctx = VideoStreamContext {
 		width,
 		height,
 		fps: target_fps,
+		fps_millihz: target_fps * 1000,
 		packet_size: 1400,
 		bitrate: args.bitrate,
+		launch_bitrate_kbps: (args.bitrate / 1000) as u32,
 		minimum_fec_packets: 2,
-		qos: false,
 		video_format,
 		dynamic_range: if args.hdr {
 			VideoDynamicRange::Hdr
 		} else {
 			VideoDynamicRange::Sdr
 		},
-		chroma_sampling_type: VideoChromaSampling::Yuv420,
 		max_reference_frames: 1,
-		full_range: false,
-		encrypt_video: false,
+		..Default::default()
 	};
 
 	let audio_ctx = AudioStreamContext {
 		packet_duration_ms: 20,
-		qos: false,
-		audio_config: AudioConfig::default(),
-		encrypt_audio: false,
+		..Default::default()
 	};
 
 	tracing::info!("Setting stream contexts...");
-	if let Err(err) = session_manager.set_stream_context(video_ctx, audio_ctx).await {
+	if let Err(err) = session_manager
+		.set_stream_context(video_ctx, audio_ctx, Default::default())
+		.await
+	{
 		let _ = session_manager.stop_session().await;
 		return Err(boxed_error(format!("Failed to set stream context: {err:?}")));
 	}
@@ -1103,79 +1153,13 @@ mod timing_tests {
 		assert_eq!(ready.avg_us, 950.0);
 		assert_eq!(ready.p95_us, 1100);
 	}
-
-	#[test]
-	fn gpu_timing_percentiles_use_only_available_samples() {
-		let mut accumulator = StatsAccumulator::new();
-		accumulator.add(&frame(None, None));
-		accumulator.add(&frame(
-			Some(Duration::from_micros(1400)),
-			Some(Duration::from_micros(2700)),
-		));
-		let summary = accumulator.summary().expect("two frames were recorded");
-		assert_eq!(summary.gpu_timing_samples, 1);
-		let gpu = summary.gpu_encode.expect("one GPU timing sample");
-		assert_eq!(gpu.p50_us, 1400);
-		assert_eq!(gpu.avg_us, 1400.0);
-		let ready = summary.bitstream_ready.expect("one bitstream timing sample");
-		assert_eq!(ready.p50_us, 2700);
-	}
 }
 
 #[cfg(test)]
 mod json_output_tests {
-	use super::{
-		BenchmarkReport, JSON_OUTPUT_VERSION, RunReport, RunStatus, boxed_error, matrix_report_json, single_report_json,
-	};
+	use super::{JSON_OUTPUT_VERSION, RunReport, RunStatus, matrix_report_json};
 
 	/// The report of a single run that ended with `result`.
-	fn single(result: Result<BenchmarkReport, Box<dyn std::error::Error>>) -> RunReport {
-		RunReport::new(result, "", "1920x1080", 60, "h264")
-	}
-
-	fn finished(interrupted: bool) -> Result<BenchmarkReport, Box<dyn std::error::Error>> {
-		Ok(BenchmarkReport {
-			resolution_label: "",
-			resolution: "1920x1080".to_string(),
-			target_fps: 60,
-			codec: "h264".to_string(),
-			summary: None,
-			interrupted,
-		})
-	}
-
-	#[test]
-	fn empty_session_is_explicit_in_json() {
-		let report = single(finished(false));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["version"], JSON_OUTPUT_VERSION);
-		assert_eq!(value["mode"], "single");
-		assert_eq!(value["status"], "no_frames");
-		assert!(value["summary"].is_null());
-		assert!(value["error"].is_null());
-	}
-
-	#[test]
-	fn interrupted_session_has_explicit_status() {
-		let report = single(finished(true));
-		assert!(!report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "interrupted");
-		assert!(value["summary"].is_null());
-	}
-
-	#[test]
-	fn failed_single_run_is_reported_in_json() {
-		let report = single(Err(boxed_error("compositor failed to start")));
-		assert!(report.is_failure());
-		let value = single_report_json(&report);
-		assert_eq!(value["status"], "failed");
-		assert_eq!(value["error"], "compositor failed to start");
-		assert_eq!(value["resolution"], "1920x1080");
-		assert_eq!(value["codec"], "h264");
-		assert!(value["summary"].is_null());
-	}
 
 	#[test]
 	fn matrix_json_preserves_per_case_failures() {

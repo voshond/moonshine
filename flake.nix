@@ -7,7 +7,7 @@
     # The source of ferriscope's Vulkan WSI layer (see nix/package.nix). Keep
     # the tag at the ferriscope version in Cargo.lock.
     ferriscope = {
-      url = "github:hgaiser/ferriscope/v0.2.2";
+      url = "github:hgaiser/ferriscope/v0.6.3";
       flake = false;
     };
   };
@@ -57,12 +57,6 @@
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
           inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.moonshine ];
-          # inputtino-sys's build.rs unconditionally links libc++. The package
-          # build strips that from the vendored crate (see nix/package.nix),
-          # but plain cargo in this shell builds the real inputtino checkout,
-          # so `cargo test`/`cargo build` need libc++ to link — same reason
-          # upstream's Arch build deps list libc++ next to gcc-libs.
-          buildInputs = [ pkgs.llvmPackages.libcxx ];
           packages = with pkgs; [
             rustfmt
             clippy

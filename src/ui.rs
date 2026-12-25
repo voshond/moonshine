@@ -4,6 +4,7 @@
 //! the configuration are written into `config.toml` with `toml_edit`, so the user's comments and
 //! layout stay in place. Each setting takes effect now, at the next stream, or after a restart.
 
+use crate::sandbox::profiles;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -13,9 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_shutdown::ShutdownManager;
 use moonshine_ui::protocol::{
-	Action, ApplicationForm, ApplicationInfo, DeviceInfo, FrameSample, HealthCheck, HealthInfo, PairingInfo,
-	PairingRequestInfo, ScannedApplication, ScannerForm, ScannerInfo, ScannerKind, ServerInfo, SessionInfo, Setting,
-	SettingOption, Snapshot, StatsEvent, StreamStart,
+	Action, ApplicationForm, ApplicationInfo, DeviceInfo, FrameSample, HealthCheck, HealthInfo, LibraryApplication,
+	OneTimePinInfo, PairingInfo, PairingLinkInfo, PairingRequestInfo, ProfileInfo, ScannedApplication, ScannerForm,
+	ScannerInfo, ScannerKind, ServerInfo, SessionInfo, Setting, SettingOption, Snapshot, StatsEvent, StreamStart,
+};
+use moonshine_ui::stream::{
+	ClientEvent, ServerEvent, StreamLink, StreamParams, StreamRequest, VideoCodec, VideoFrame, WebTransportCertificate,
 };
 use moonshine_ui::{Backend, LogBuffer, Network, Options, UiServer};
 use serde_json::Value;
@@ -29,7 +33,10 @@ use crate::config::Config;
 use crate::gpu::GpuContext;
 use crate::healthcheck::{self, CheckOutcome, HealthReport};
 use crate::session::application::ApplicationConfig;
+use crate::session::browser::BrowserStreamRequest;
+use crate::session::browser::{BrowserCommand, BrowserEvent, BrowserStream};
 use crate::session::manager::{SessionManager, SessionPhase, SessionSettings};
+use crate::session::stream::audio::{AudioChannels, AudioConfig};
 use crate::session::stream::video::{FrameStats, StreamEvent, StreamInfo, VideoDynamicRange, VideoFormat};
 use crate::webserver::Webserver;
 
@@ -68,6 +75,8 @@ struct SettingSpec {
 	max: i64,
 	placeholder: Option<&'static str>,
 	advanced: bool,
+	/// Shown, but only config.toml can change it.
+	read_only: bool,
 }
 
 const fn setting(
@@ -92,6 +101,7 @@ const fn setting(
 		max: i64::MAX,
 		placeholder: None,
 		advanced: false,
+		read_only: false,
 	}
 }
 
@@ -104,6 +114,11 @@ const fn bounded(mut spec: SettingSpec, min: i64, max: i64, unit: Option<&'stati
 
 const fn advanced(mut spec: SettingSpec) -> SettingSpec {
 	spec.advanced = true;
+	spec
+}
+
+const fn read_only(mut spec: SettingSpec) -> SettingSpec {
+	spec.read_only = true;
 	spec
 }
 
@@ -145,6 +160,24 @@ const SETTINGS: &[SettingSpec] = &[
 		"Blocks suspend during a stream.",
 		Kind::Bool,
 		Effect::NextStream,
+	),
+	setting(
+		"allow_sleep",
+		&["allow_sleep"],
+		GENERAL,
+		"Let devices put the computer to sleep",
+		"Paired devices that may launch apps can suspend it while no stream runs.",
+		Kind::Bool,
+		Effect::Now,
+	),
+	setting(
+		"allow_restart_shutdown",
+		&["allow_restart_shutdown"],
+		GENERAL,
+		"Let devices restart and shut down the computer",
+		"Paired devices that may launch apps can restart or shut it down while no stream runs.",
+		Kind::Bool,
+		Effect::Now,
 	),
 	setting(
 		"hdr",
@@ -191,6 +224,24 @@ const SETTINGS: &[SettingSpec] = &[
 		Effect::NextStream,
 	),
 	setting(
+		"dynamic_hdr",
+		&["stream", "video", "dynamic_hdr"],
+		VIDEO,
+		"HDR data for each picture",
+		"Measure how bright each HDR picture is, and tell the client's screen: as HDR10+, or as Dolby Vision for a Nightjar client that asks for it. A screen without them shows HDR10 as before. Costs a little GPU time for each picture.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
+	setting(
+		"adaptive_bitrate",
+		&["stream", "video", "adaptive_bitrate"],
+		VIDEO,
+		"Lower the bitrate for the network",
+		"For Nightjar clients: lower the bitrate when the network cannot carry it, and raise it again after.",
+		Kind::Bool,
+		Effect::NextStream,
+	),
+	setting(
 		"encrypt",
 		&["stream", "video", "encrypt"],
 		VIDEO,
@@ -198,6 +249,15 @@ const SETTINGS: &[SettingSpec] = &[
 		"AES-128-GCM. Turn off only on a network you trust.",
 		Kind::Bool,
 		Effect::Restart,
+	),
+	setting(
+		"microphone",
+		&["stream", "audio", "microphone"],
+		GENERAL,
+		"Microphone",
+		"Applications can record from the microphone of a browser stream. The browser asks for permission when an application starts to record.",
+		Kind::Bool,
+		Effect::NextStream,
 	),
 	setting(
 		"keyboard_layout",
@@ -231,6 +291,32 @@ const SETTINGS: &[SettingSpec] = &[
 		Kind::Bool,
 		Effect::NextStream,
 	),
+	setting(
+		"motion_profile",
+		&["stream", "control", "gamepad", "motion_profile"],
+		INPUT,
+		"Motion controls",
+		"A controller of unknown type that has a gyroscope shows as this controller, so that applications get its motion. Off shows it as an Xbox controller without motion. Xbox, PlayStation and Switch controllers keep their own type, and a Steam Deck's own controller shows as a Steam Controller (with Moonlight 6.2 or later, outside the Deck's Game Mode).",
+		Kind::Choice(&[
+			("off", "Off"),
+			("dualsense", "DualSense"),
+			("dualshock4", "DualShock 4"),
+			("switch_pro", "Switch Pro Controller"),
+			("steam_controller", "Steam Controller (Steam and SDL only)"),
+		]),
+		Effect::NextStream,
+	),
+	// Deliberately read-only: whoever can open this page could otherwise turn browser streaming
+	// on themselves. Only an edit of config.toml can turn it on or off.
+	read_only(setting(
+		"ui_streaming",
+		&["ui", "streaming"],
+		NETWORK,
+		"Stream in the browser",
+		"Play sessions in this page. Change it in config.toml ([ui] streaming); this page cannot change it, on purpose.",
+		Kind::Bool,
+		Effect::Restart,
+	)),
 	advanced(setting(
 		"ui_allowed_networks",
 		&["ui", "allowed_networks"],
@@ -355,6 +441,8 @@ pub struct UiContext {
 	pub health: Option<HealthReport>,
 	pub supported_codecs: u32,
 	pub hdr_supported: bool,
+	/// Whether the GPU runs PyroWave, which the browser stream offers.
+	pub pyrowave_supported: bool,
 	pub logs: LogBuffer,
 	/// Set when the user asks for a restart, before the shutdown starts.
 	pub restart_requested: Arc<AtomicBool>,
@@ -396,8 +484,50 @@ pub async fn spawn(context: UiContext) -> Result<Option<UiServer>, ()> {
 			.iter()
 			.map(|name| name.trim().to_string()),
 	);
+	let stream_host = context
+		.config
+		.ui
+		.stream_host
+		.as_deref()
+		.map(str::trim)
+		.filter(|host| !host.is_empty())
+		.map(|host| host.trim_start_matches('[').trim_end_matches(']').to_string());
+	// The stream checks its own `Host` like the page does, so a configured name must be allowed.
+	if let Some(name) = stream_host
+		.as_ref()
+		.filter(|host| host.parse::<std::net::IpAddr>().is_err())
+		&& !host_names.iter().any(|known| known.eq_ignore_ascii_case(name))
+	{
+		host_names.push(name.clone());
+	}
+
+	// Streaming in the browser needs a secure page, so serve HTTPS when the certificate loads.
+	let tls = match crate::tls::control_panel_tls_config(&context.config, &host_names) {
+		Ok(tls) => Some(Arc::new(tls)),
+		Err(()) => {
+			tracing::warn!(
+				"The control panel serves plain HTTP only, so it cannot stream to a browser on another computer."
+			);
+			None
+		},
+	};
+
+	// WebTransport needs a certificate that the browser trusts, or a short-lived one that the page
+	// pins by its hash.
+	let stream_certificate = match (&context.config.ui.certificate, &context.config.ui.private_key) {
+		(Some(certificate), Some(private_key)) => WebTransportCertificate::Files {
+			certificate: certificate.clone(),
+			private_key: private_key.clone(),
+		},
+		_ => WebTransportCertificate::SelfSigned {
+			names: std::iter::once("localhost".to_string())
+				.chain(host_names.iter().cloned())
+				.collect(),
+		},
+	};
 
 	let logs = context.logs.clone();
+	let streaming = context.config.ui.streaming;
 	let backend = Arc::new(UiBackend::new(context));
 	let server = moonshine_ui::serve(
 		backend,
@@ -405,6 +535,10 @@ pub async fn spawn(context: UiContext) -> Result<Option<UiServer>, ()> {
 			listen,
 			allowed_networks: allowed,
 			host_names,
+			tls,
+			stream_certificate,
+			stream_host,
+			streaming,
 		},
 		logs,
 	)
@@ -431,12 +565,57 @@ pub struct UiBackend {
 	gpu_name: String,
 	supported_codecs: u32,
 	hdr_supported: bool,
+	pyrowave_supported: bool,
 	logs: LogBuffer,
 	stats_tx: broadcast::Sender<StatsEvent>,
 	stream: Arc<Mutex<Option<StreamStart>>>,
 	started: u64,
 	restart_requested: Arc<AtomicBool>,
 	shutdown: ShutdownManager<ShutdownReason>,
+	/// Bytes on disk of each profile, measured in the background (a Steam profile can hold
+	/// hundreds of GB, too much to walk for each snapshot).
+	profile_sizes: Arc<Mutex<BTreeMap<String, u64>>>,
+	/// Wakes the measuring task early.
+	measure_profiles: Arc<tokio::sync::Notify>,
+}
+
+/// How often the profiles are measured.
+const PROFILE_MEASURE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The one-time PIN that waits, with its pairing links and their QR codes.
+fn one_time_pin_info(client_manager: &ClientManager, webserver: &Webserver) -> Option<OneTimePinInfo> {
+	let shown = client_manager.one_time_pin()?;
+	let links = webserver
+		.pairing_links(&shown.pin, &shown.passphrase)
+		.into_iter()
+		.map(|(address, link)| PairingLinkInfo {
+			address,
+			qr_svg: qr_svg(&link),
+			link,
+		})
+		.collect();
+	let expires = std::time::SystemTime::now() + shown.left;
+	Some(OneTimePinInfo {
+		pin: shown.pin,
+		passphrase: shown.passphrase,
+		expires: unix(expires),
+		links,
+	})
+}
+
+/// A QR code of `text` as SVG, for the control panel.
+fn qr_svg(text: &str) -> String {
+	match qrcode::QrCode::new(text.as_bytes()) {
+		Ok(code) => code
+			.render::<qrcode::render::svg::Color>()
+			.min_dimensions(200, 200)
+			.quiet_zone(true)
+			.build(),
+		Err(e) => {
+			tracing::warn!("Failed to make a QR code of the pairing link: {e}");
+			String::new()
+		},
+	}
 }
 
 fn unix(time: SystemTime) -> u64 {
@@ -474,6 +653,7 @@ fn stream_start(info: &StreamInfo) -> StreamStart {
 			VideoFormat::H264 => "H.264",
 			VideoFormat::Hevc => "HEVC",
 			VideoFormat::Av1 => "AV1",
+			VideoFormat::PyroWave => "PyroWave",
 		}
 		.to_string(),
 		hdr: info.dynamic_range == VideoDynamicRange::Hdr,
@@ -498,7 +678,9 @@ fn frame_sample(frame: &FrameStats) -> FrameSample {
 	}
 }
 
-fn codec_names(codecs: u32) -> Vec<String> {
+/// The codecs a Moonlight client can get (`codecs`, the health check's flags), and PyroWave for
+/// the browser.
+fn codec_names(codecs: u32, pyrowave: bool) -> Vec<String> {
 	let mut names = Vec::new();
 	if codecs & healthcheck::CODEC_H264 != 0 {
 		names.push("H.264".to_string());
@@ -508,6 +690,9 @@ fn codec_names(codecs: u32) -> Vec<String> {
 	}
 	if codecs & (healthcheck::CODEC_AV1_MAIN8 | healthcheck::CODEC_AV1_MAIN10) != 0 {
 		names.push("AV1".to_string());
+	}
+	if pyrowave {
+		names.push("PyroWave".to_string());
 	}
 	names
 }
@@ -550,6 +735,38 @@ impl UiBackend {
 			}
 		});
 
+		let profile_sizes = Arc::new(Mutex::new(BTreeMap::new()));
+		let measure_profiles = Arc::new(tokio::sync::Notify::new());
+		tokio::spawn({
+			let sizes = profile_sizes.clone();
+			let wake = measure_profiles.clone();
+			let session_manager = context.session_manager.clone();
+			let shutdown = context.shutdown.clone();
+			// The task must end at shutdown: its `SessionManager` clone holds the shutdown open.
+			async move {
+				let measure = async move {
+					loop {
+						// Walking a big profile competes with a game for disk access: wait until no
+						// stream runs.
+						while session_manager.status().await.is_some() {
+							tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+						}
+						let measured = tokio::task::spawn_blocking(|| {
+							profiles::list()
+								.into_iter()
+								.map(|profile| (profile.name, profiles::disk_usage(&profile.path)))
+								.collect::<BTreeMap<_, _>>()
+						})
+						.await
+						.unwrap_or_default();
+						*sizes.lock().unwrap_or_else(PoisonError::into_inner) = measured;
+						let _ = tokio::time::timeout(PROFILE_MEASURE_INTERVAL, wake.notified()).await;
+					}
+				};
+				let _ = shutdown.wrap_cancel(measure).await;
+			}
+		});
+
 		Self {
 			current: Mutex::new(context.config.clone()),
 			startup: context.config,
@@ -564,13 +781,120 @@ impl UiBackend {
 			gpu_name,
 			supported_codecs: context.supported_codecs,
 			hdr_supported: context.hdr_supported,
+			pyrowave_supported: context.pyrowave_supported,
 			logs: context.logs,
 			stats_tx,
 			stream,
 			started: unix(SystemTime::now()),
 			restart_requested: context.restart_requested,
 			shutdown: context.shutdown,
+			profile_sizes,
+			measure_profiles,
 		}
+	}
+
+	/// The profiles on disk, and the ones that the configuration names.
+	async fn profiles(&self, config: &Config) -> Vec<ProfileInfo> {
+		let mut used_by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+		for application in &config.applications {
+			if let Some(name) = &application.profile {
+				used_by.entry(name.clone()).or_default().push(application.title.clone());
+			}
+		}
+		for scanner in &config.application_scanners {
+			if let Some(name) = scanner.profile() {
+				used_by
+					.entry(name.to_string())
+					.or_default()
+					.push(format!("{} scanner", scanner_name(scanner)));
+			}
+		}
+		for device in self.client_manager.paired_devices().unwrap_or_default() {
+			if let Some(name) = device.steam_profile {
+				let device = if device.name.is_empty() {
+					default_device_name(&device.fingerprint)
+				} else {
+					device.name
+				};
+				used_by.entry(name).or_default().push(format!("Steam on {device}"));
+			}
+		}
+		let on_disk: BTreeMap<String, PathBuf> = profiles::list().into_iter().map(|p| (p.name, p.path)).collect();
+		let running = self
+			.session_manager
+			.get_session_context()
+			.await
+			.ok()
+			.flatten()
+			.and_then(|context| context.application.profile);
+		let sizes = self
+			.profile_sizes
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clone();
+
+		let mut names: Vec<String> = on_disk.keys().chain(used_by.keys()).cloned().collect();
+		names.sort();
+		names.dedup();
+		names
+			.into_iter()
+			.filter(|name| profiles::validate_name(name).is_ok())
+			.map(|name| ProfileInfo {
+				path: on_disk
+					.get(&name)
+					.cloned()
+					.or_else(|| profiles::profile_dir(&name).ok())
+					.map(|path| path.display().to_string())
+					.unwrap_or_default(),
+				exists: on_disk.contains_key(&name),
+				size: sizes.get(&name).copied(),
+				used_by: used_by.remove(&name).unwrap_or_default(),
+				in_use: running.as_deref() == Some(name.as_str()),
+				name,
+			})
+			.collect()
+	}
+
+	async fn delete_profile(&self, name: &str) -> Result<String, String> {
+		profiles::validate_name(name)?;
+		let running = self
+			.session_manager
+			.get_session_context()
+			.await
+			.ok()
+			.flatten()
+			.and_then(|context| context.application.profile);
+		if running.as_deref() == Some(name) {
+			return Err(format!(
+				"The running stream uses the profile \"{name}\". Stop the stream first."
+			));
+		}
+		let owned = name.to_string();
+		tokio::task::spawn_blocking(move || profiles::delete(&owned))
+			.await
+			.map_err(|e| format!("Failed to delete the profile: {e}"))??;
+		self.profile_sizes
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.remove(name);
+		self.measure_profiles.notify_one();
+		tracing::info!("Deleted the profile {name}.");
+		let config = self.current();
+		let used = config.applications.iter().any(|a| a.profile.as_deref() == Some(name))
+			|| config
+				.application_scanners
+				.iter()
+				.any(|scanner| scanner.profile() == Some(name))
+			|| self.client_manager.paired_devices().is_ok_and(|devices| {
+				devices
+					.iter()
+					.any(|device| device.steam_profile.as_deref() == Some(name))
+			});
+		Ok(if used {
+			format!("Deleted the profile \"{name}\". What uses it starts with a new, empty profile.")
+		} else {
+			format!("Deleted the profile \"{name}\".")
+		})
 	}
 
 	fn current(&self) -> Config {
@@ -611,6 +935,7 @@ impl UiBackend {
 			audio_channels: status.context.audio_channels as u32,
 			stream: status.stream.as_ref().map(stream_start),
 			started: unix(status.started),
+			browser_rejoin: status.browser_rejoin,
 		};
 		Some((info, status.client))
 	}
@@ -660,6 +985,7 @@ impl UiBackend {
 					max: (matches!(spec.kind, Kind::Number | Kind::Range) && spec.max != i64::MAX).then_some(spec.max),
 					placeholder: spec.placeholder.map(str::to_string),
 					advanced: spec.advanced,
+					read_only: spec.read_only,
 				}
 			})
 			.collect()
@@ -703,15 +1029,14 @@ impl UiBackend {
 		*self.current.lock().unwrap_or_else(PoisonError::into_inner) = config.clone();
 
 		self.webserver.set_pairing_enabled(config.webserver.enable_pairing);
+		self.webserver.set_allow_sleep(config.allow_sleep);
+		self.webserver.set_allow_restart_shutdown(config.allow_restart_shutdown);
+		self.webserver.set_files(config.files.clone());
+		if let Some(dvr) = self.session_manager.dvr().await {
+			dvr.set_config(config.dvr.clone());
+		}
 		self.session_manager
-			.update_settings(SessionSettings {
-				compositor: config.compositor.clone(),
-				video: config.stream.video.clone(),
-				audio: config.stream.audio.clone(),
-				control: config.stream.control.clone(),
-				stream_timeout: config.stream.timeout,
-				inhibit_sleep: config.inhibit_sleep,
-			})
+			.update_settings(SessionSettings::from(&config))
 			.await;
 		Ok(config)
 	}
@@ -733,6 +1058,9 @@ impl UiBackend {
 				.iter()
 				.find(|spec| spec.key == key)
 				.ok_or_else(|| format!("Unknown setting '{key}'."))?;
+			if spec.read_only {
+				return Err(format!("'{}' can only be changed in config.toml.", spec.label));
+			}
 			edits.push((spec, validate_setting(spec, value)?));
 		}
 
@@ -1020,7 +1348,19 @@ fn application_form(application: &ApplicationConfig) -> ApplicationForm {
 		pre_command: command_lines(&application.pre_command),
 		post_command: command_lines(&application.post_command),
 		env: env_lines(&application.env),
+		profile: application.profile.clone().unwrap_or_default(),
+		host_gamepads: application.host_gamepads,
 	}
+}
+
+/// A profile name from a form: empty for none, otherwise checked.
+fn parse_profile(text: &str) -> Result<Option<String>, String> {
+	let name = text.trim();
+	if name.is_empty() {
+		return Ok(None);
+	}
+	profiles::validate_name(name)?;
+	Ok(Some(name.to_string()))
 }
 
 fn apply_application_form(
@@ -1048,6 +1388,8 @@ fn apply_application_form(
 	application.pre_command = parse_command_lines(&form.pre_command, "before-launch command")?;
 	application.post_command = parse_command_lines(&form.post_command, "after-exit command")?;
 	application.env = parse_env(&form.env)?;
+	application.profile = parse_profile(&form.profile)?;
+	application.host_gamepads = form.host_gamepads;
 	Ok(application)
 }
 
@@ -1066,7 +1408,7 @@ const SCANNER_KINDS: &[ScannerKindSpec] = &[
 		name: "Steam",
 		description: "Installed games in your Steam libraries.",
 		path_label: "Steam folder",
-		default: r#"{"type":"steam","library":"$HOME/.local/share/Steam","command":["/usr/bin/steam","-bigpicture","steam://rungameid/{game_id}"]}"#,
+		default: r#"{"type":"steam","library":"$HOME/.local/share/Steam","command":["/usr/bin/steam","-steamos3","-bigpicture","steam://rungameid/{game_id}"]}"#,
 	},
 	ScannerKindSpec {
 		kind: "desktop",
@@ -1088,6 +1430,13 @@ const SCANNER_KINDS: &[ScannerKindSpec] = &[
 		description: "Epic, GOG and Amazon games in Heroic.",
 		path_label: "Heroic config folder",
 		default: r#"{"type":"heroic","command":["heroic","--no-gui","heroic://launch?appName={app_name}&runner={runner}"]}"#,
+	},
+	ScannerKindSpec {
+		kind: "epic",
+		name: "Epic Games Launcher",
+		description: "Games installed by the Epic Games Launcher.",
+		path_label: "Epic data folder",
+		default: r#"{"type":"epic","command":["epic-games-launcher","com.epicgames.launcher://apps/{app_id}?action=launch&silent=true"]}"#,
 	},
 	ScannerKindSpec {
 		kind: "bottles",
@@ -1112,12 +1461,22 @@ fn default_scanner(kind: &str) -> Option<ApplicationScannerConfig> {
 		.ok()
 }
 
+/// The name of a scanner's kind, as the control panel shows it.
+fn scanner_name(config: &ApplicationScannerConfig) -> &'static str {
+	let kind = scanner_kind(config);
+	SCANNER_KINDS
+		.iter()
+		.find(|spec| spec.kind == kind)
+		.map_or(kind, |spec| spec.name)
+}
+
 fn scanner_kind(config: &ApplicationScannerConfig) -> &'static str {
 	match config {
 		ApplicationScannerConfig::Steam(_) => "steam",
 		ApplicationScannerConfig::Desktop(_) => "desktop",
 		ApplicationScannerConfig::Lutris(_) => "lutris",
 		ApplicationScannerConfig::Heroic(_) => "heroic",
+		ApplicationScannerConfig::Epic(_) => "epic",
 		ApplicationScannerConfig::Bottles(_) => "bottles",
 		ApplicationScannerConfig::Faugus(_) => "faugus",
 	}
@@ -1145,6 +1504,7 @@ fn scanner_path(config: &ApplicationScannerConfig) -> String {
 			.join("\n"),
 		ApplicationScannerConfig::Lutris(config) => config.pga_db.display().to_string(),
 		ApplicationScannerConfig::Heroic(config) => config.config_dir.display().to_string(),
+		ApplicationScannerConfig::Epic(config) => config.data_dir.display().to_string(),
 		ApplicationScannerConfig::Bottles(config) => config.data_dir.display().to_string(),
 		ApplicationScannerConfig::Faugus(config) => config.data_dir.display().to_string(),
 	}
@@ -1156,6 +1516,7 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		ApplicationScannerConfig::Desktop(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Lutris(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Heroic(c) => (&c.pre_command, &c.post_command, &c.env),
+		ApplicationScannerConfig::Epic(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Bottles(c) => (&c.pre_command, &c.post_command, &c.env),
 		ApplicationScannerConfig::Faugus(c) => (&c.pre_command, &c.post_command, &c.env),
 	};
@@ -1167,6 +1528,7 @@ fn scanner_form(config: &ApplicationScannerConfig) -> ScannerForm {
 		pre_command: command_lines(pre),
 		post_command: command_lines(post),
 		env: env_lines(env),
+		profile: config.profile().unwrap_or_default().to_string(),
 	}
 }
 
@@ -1182,10 +1544,20 @@ fn apply_scanner_form(form: &ScannerForm, base: ApplicationScannerConfig) -> Res
 	if paths.is_empty() {
 		return Err("Type the folder or file that the scanner reads.".to_string());
 	}
-	if let Some(missing) = paths.iter().find(|path| !path_exists(path)) {
-		return Err(format!(
-			"Moonshine cannot find {missing}. Install the launcher, or type the place where it keeps its data."
-		));
+	let profile = parse_profile(&form.profile)?;
+	// With a profile, the scanner reads the path in the profile's home folder.
+	let exists = |path: &str| {
+		crate::app_scanner::resolve_path(Path::new(path.trim()), profile.as_deref()).is_ok_and(|path| path.exists())
+	};
+	if let Some(missing) = paths.iter().find(|path| !exists(path)) {
+		return Err(match &profile {
+			Some(name) => format!(
+				"Moonshine cannot find {missing} in the profile \"{name}\". Start the launcher once with this profile, or type the place where it keeps its data."
+			),
+			None => format!(
+				"Moonshine cannot find {missing}. Install the launcher, or type the place where it keeps its data."
+			),
+		});
 	}
 
 	let mut value = serde_json::to_value(&base).map_err(|e| format!("Failed to edit the scanner: {e}"))?;
@@ -1205,6 +1577,10 @@ fn apply_scanner_form(form: &ScannerForm, base: ApplicationScannerConfig) -> Res
 	value["post_command"] = serde_json::to_value(parse_command_lines(&form.post_command, "after-exit command")?)
 		.map_err(|e| e.to_string())?;
 	value["env"] = serde_json::to_value(parse_env(&form.env)?).map_err(|e| e.to_string())?;
+	value["profile"] = match profile {
+		Some(name) => Value::from(name),
+		None => Value::Null,
+	};
 	serde_json::from_value(value).map_err(|e| format!("The scanner settings are not valid: {e}"))
 }
 
@@ -1228,6 +1604,8 @@ impl Backend for UiBackend {
 				},
 				paired_at: device.paired_at.map(unix),
 				last_seen: device.last_seen.map(unix),
+				permissions: device.permissions.0,
+				steam_profile: device.steam_profile.unwrap_or_default(),
 				fingerprint: device.fingerprint,
 			})
 			.collect();
@@ -1251,13 +1629,16 @@ impl Backend for UiBackend {
 			})
 			.collect();
 
+		// Before the literal: a lock guard in it must not live across this await.
+		let profiles = self.profiles(&config).await;
 		Snapshot {
 			server: ServerInfo {
 				name: self.startup.name.clone(),
 				version: env!("CARGO_PKG_VERSION").to_string(),
 				gpu: self.gpu_name.clone(),
-				codecs: codec_names(self.supported_codecs),
+				codecs: codec_names(self.supported_codecs, self.pyrowave_supported),
 				hdr: self.hdr_supported,
+				browser_streaming: self.startup.ui.streaming,
 				address: self.startup.address.clone(),
 				config_path: self.config_path.display().to_string(),
 				started: self.started,
@@ -1273,8 +1654,11 @@ impl Backend for UiBackend {
 					.map(|request| PairingRequestInfo {
 						id: request.id,
 						since: unix(request.since),
+						name: request.name,
+						address: request.address.map(|address| address.to_string()).unwrap_or_default(),
 					})
 					.collect(),
+				one_time: one_time_pin_info(&self.client_manager, &self.webserver),
 			},
 			devices,
 			applications: config
@@ -1286,11 +1670,23 @@ impl Backend for UiBackend {
 					form: application_form(application),
 				})
 				.collect(),
+			library: self
+				.application_manager
+				.applications()
+				.iter()
+				.map(|application| LibraryApplication {
+					id: application.id(),
+					title: application.title.clone(),
+					boxart: application.boxart.is_some(),
+				})
+				.collect(),
 			scanners,
 			scanner_kinds: self.scanner_kinds(),
 			scanned_at: self.application_manager.scanned_at().map(unix),
 			settings: self.settings(&config),
 			restart_needed: self.restart_needed(&config),
+			profiles,
+			show_guide: self.client_manager.persistent_state().show_guide().unwrap_or(true),
 		}
 	}
 
@@ -1304,13 +1700,35 @@ impl Backend for UiBackend {
 				Ok("Stream stopped.".to_string())
 			},
 			Action::SubmitPin { id, pin } => {
-				if pin.len() != 4 || !pin.chars().all(|c| c.is_ascii_digit()) {
+				if !crate::clients::is_valid_pin(&pin) {
 					return Err("Type the 4 digits that Moonlight shows.".to_string());
 				}
 				self.client_manager.submit_pin(&id, &pin).map_err(|()| {
 					"This pairing request is no longer waiting. Start pairing again in Moonlight.".to_string()
 				})?;
 				Ok("PIN sent. Moonlight finishes pairing. If the PIN was wrong, Moonlight shows an error.".to_string())
+			},
+			Action::DenyPairing { id } => {
+				if !self.client_manager.deny_pairing(&id) {
+					return Err("This pairing request is no longer waiting.".to_string());
+				}
+				Ok("Pairing request denied. The device is not paired.".to_string())
+			},
+			Action::CreateOneTimePin => {
+				if !self.webserver.pairing_enabled() {
+					return Err("Pairing is off. Allow new devices first.".to_string());
+				}
+				self.client_manager
+					.create_one_time_pin()
+					.map_err(|()| "Failed to make a one-time PIN. Check the logs.".to_string())?;
+				Ok(
+					"Type the PIN and the passphrase in Nightjar, or scan the code. They work once, for 3 minutes."
+						.to_string(),
+				)
+			},
+			Action::CancelOneTimePin => {
+				self.client_manager.cancel_one_time_pin();
+				Ok("The one-time PIN no longer works.".to_string())
 			},
 			Action::SetPairing { enabled } => {
 				self.edit_config(|document, _| {
@@ -1329,6 +1747,31 @@ impl Backend for UiBackend {
 					Ok(true) => Ok("Saved.".to_string()),
 					Ok(false) => Err("This device is no longer paired.".to_string()),
 					Err(()) => Err("Failed to save the name. Check the logs.".to_string()),
+				}
+			},
+			Action::SetPermissions {
+				fingerprint,
+				permissions,
+			} => match self
+				.client_manager
+				.set_permissions(&fingerprint, crate::clients::Permissions(permissions))
+			{
+				Ok(true) => Ok(
+					"Saved. A stream that runs keeps its permissions until the device starts or resumes it."
+						.to_string(),
+				),
+				Ok(false) => Err("This device is no longer paired.".to_string()),
+				Err(()) => Err("Failed to save the permissions. Check the logs.".to_string()),
+			},
+			Action::SetSteamProfile { fingerprint, profile } => {
+				let profile = Some(profile.trim().to_string()).filter(|name| !name.is_empty());
+				if let Some(name) = &profile {
+					profiles::validate_name(name)?;
+				}
+				match self.client_manager.set_steam_profile(&fingerprint, profile) {
+					Ok(true) => Ok("Saved. The next start of Steam from this device uses it.".to_string()),
+					Ok(false) => Err("This device is no longer paired.".to_string()),
+					Err(()) => Err("Failed to save the profile. Check the logs.".to_string()),
 				}
 			},
 			Action::UnpairDevice { fingerprint } => {
@@ -1466,6 +1909,15 @@ impl Backend for UiBackend {
 				})
 			},
 			Action::SaveSettings { values } => self.save_settings(values).await,
+			Action::DeleteProfile { name } => self.delete_profile(&name).await,
+			Action::SetGuide { enabled } => {
+				self.client_manager
+					.persistent_state()
+					.set_show_guide(enabled)
+					.map_err(|()| "Failed to save the guide setting. Check the logs.".to_string())?;
+				// No message: the page shows the change itself.
+				Ok(String::new())
+			},
 			Action::RunHealthCheck => {
 				{
 					let mut health = self.health.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1478,8 +1930,10 @@ impl Backend for UiBackend {
 				let config = self.current();
 				let gpu = self.gpu.clone();
 				tokio::spawn(async move {
-					let report =
-						tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&config), &gpu)).await;
+					let report = tokio::task::spawn_blocking(move || {
+						healthcheck::run_healthcheck(Some(&config), &gpu, healthcheck::PortCheck::Skip)
+					})
+					.await;
 					let mut health = health.lock().unwrap_or_else(PoisonError::into_inner);
 					match report {
 						Ok(report) => *health = health_info(&report),
@@ -1566,9 +2020,237 @@ impl Backend for UiBackend {
 		report
 	}
 
+	async fn boxart(&self, id: i32) -> Option<(Vec<u8>, &'static str)> {
+		let path = self.application_manager.find(id)?.boxart?;
+		tokio::task::spawn_blocking(move || read_boxart(&path)).await.ok()?
+	}
+
 	async fn refresh(&self) {
 		self.application_manager.refresh().await;
 	}
+
+	async fn start_stream(&self, request: StreamRequest) -> Result<StreamLink, String> {
+		if request.width < 320 || request.height < 200 || request.width > 7680 || request.height > 4320 {
+			return Err(format!(
+				"A resolution of {}x{} is not supported.",
+				request.width, request.height
+			));
+		}
+		if !(10..=240).contains(&request.fps) {
+			return Err(format!("A frame rate of {} is not supported.", request.fps));
+		}
+		let bitrate_kbps = request.bitrate_kbps.clamp(500, 500_000);
+		let audio_channels = match request.audio_channels {
+			2 => AudioChannels::Stereo,
+			6 => AudioChannels::Surround51,
+			8 => AudioChannels::Surround71,
+			n => return Err(format!("{n} audio channels are not supported (only 2, 6 and 8).")),
+		};
+
+		// The codecs that both the browser and the GPU support in 10 bits, best first. H.264 has no
+		// HDR here. PyroWave comes last: the browser offers it only when the user chose it.
+		let codecs_10bit: Vec<VideoFormat> = [VideoCodec::Hevc, VideoCodec::Av1, VideoCodec::Pyrowave]
+			.into_iter()
+			.filter(|codec| request.codecs_10bit.contains(codec))
+			.filter(|codec| match codec {
+				VideoCodec::Hevc => self.supported_codecs & healthcheck::CODEC_HEVC_MAIN10 != 0,
+				VideoCodec::Pyrowave => self.pyrowave_supported,
+				_ => self.supported_codecs & healthcheck::CODEC_AV1_MAIN10 != 0,
+			})
+			.map(video_format)
+			.collect();
+		if request.hdr && !self.hdr_supported {
+			return Err("HDR is off on this computer (see [compositor] hdr and the health check).".to_string());
+		}
+		if request.hdr && codecs_10bit.is_empty() {
+			return Err(
+				"This browser and this computer have no 10-bit codec in common, so HDR is not possible.".to_string(),
+			);
+		}
+
+		// The codecs that both the browser and the GPU support, best first.
+		let codecs: Vec<VideoFormat> = [
+			VideoCodec::Hevc,
+			VideoCodec::H264,
+			VideoCodec::Av1,
+			VideoCodec::Pyrowave,
+		]
+		.into_iter()
+		.filter(|codec| request.codecs.contains(codec))
+		.filter(|codec| {
+			let flags = match codec {
+				VideoCodec::H264 => healthcheck::CODEC_H264,
+				VideoCodec::Hevc => healthcheck::CODEC_HEVC,
+				VideoCodec::Av1 => healthcheck::CODEC_AV1_MAIN8,
+				VideoCodec::Pyrowave => return self.pyrowave_supported,
+			};
+			self.supported_codecs & flags != 0
+		})
+		.map(video_format)
+		.collect();
+		if codecs.is_empty() {
+			return Err(format!(
+				"This browser can decode none of the codecs this computer encodes ({}).",
+				codec_names(self.supported_codecs, self.pyrowave_supported).join(", ")
+			));
+		}
+
+		// A running session has its application; a new one needs a known application.
+		let application = match self.application_manager.find(request.application_id) {
+			Some(application) => application,
+			None => match self.session_manager.status().await {
+				Some(status) => status.context.application,
+				None => return Err("The application does not exist (anymore).".to_string()),
+			},
+		};
+
+		// Even sizes: the encoder works on 2x2 chroma blocks.
+		let stream = self
+			.session_manager
+			.stream_to_browser(BrowserStreamRequest {
+				application,
+				application_id: request.application_id,
+				width: request.width & !1,
+				height: request.height & !1,
+				fps: request.fps,
+				// The bitrate is the whole stream's, like Moonlight's: FEC and audio fit within it.
+				bitrate: crate::session::stream::video::video_bitrate_within(
+					bitrate_kbps as usize * 1000,
+					self.startup.stream.video.fec_percentage,
+					AudioConfig::from_channels(audio_channels, 0, audio_channels == AudioChannels::Stereo)
+						.stream_config
+						.bitrate as usize,
+				),
+				codecs,
+				codecs_10bit,
+				hdr: request.hdr,
+				yuv444: request.yuv444,
+				audio_channels,
+			})
+			.await?;
+
+		Ok(stream_link(stream, self.startup.stream.video.fec_percentage))
+	}
+}
+
+fn video_format(codec: VideoCodec) -> VideoFormat {
+	match codec {
+		VideoCodec::H264 => VideoFormat::H264,
+		VideoCodec::Hevc => VideoFormat::Hevc,
+		VideoCodec::Av1 => VideoFormat::Av1,
+		VideoCodec::Pyrowave => VideoFormat::PyroWave,
+	}
+}
+
+/// Hand a session's browser stream to the control panel, in its terms.
+fn stream_link(stream: BrowserStream, fec_percent: u8) -> StreamLink {
+	let BrowserStream {
+		video_format,
+		hdr,
+		width,
+		height,
+		fps,
+		bitrate,
+		audio_layout,
+		audio_sample_rate,
+		video,
+		audio,
+		events,
+		commands,
+	} = stream;
+
+	let video = futures_util::stream::unfold(video, |mut video| async move {
+		let frame = video.recv().await?;
+		Some((
+			VideoFrame {
+				data: frame.data,
+				key_frame: frame.key_frame,
+				recovery: frame.recovery,
+				number: frame.frame_number,
+				captured_at: frame.captured_at,
+			},
+			video,
+		))
+	});
+	let audio = futures_util::stream::unfold(audio, |mut audio| async move {
+		let packet = audio.recv().await?;
+		Some((packet, audio))
+	});
+	let events = futures_util::stream::unfold(events, |mut events| async move {
+		let event = match events.recv().await? {
+			BrowserEvent::Feedback(packet) => ServerEvent::Feedback(packet),
+			BrowserEvent::Ended(reason) => ServerEvent::Ended(reason),
+			BrowserEvent::Microphone(application) => ServerEvent::Microphone(application),
+		};
+		Some((event, events))
+	});
+
+	// The control panel's commands, in the session's terms. When the control panel drops its
+	// sender, this task ends and drops the session's, which detaches the browser.
+	let (commands_tx, mut commands_rx) = tokio::sync::mpsc::channel(256);
+	tokio::spawn(async move {
+		while let Some(event) = commands_rx.recv().await {
+			let command = match event {
+				ClientEvent::Start => BrowserCommand::Start,
+				ClientEvent::Input(packet) => BrowserCommand::Input(packet),
+				ClientEvent::RequestKeyFrame => BrowserCommand::RequestKeyFrame,
+				ClientEvent::InvalidateReferenceFrames { first, last } => {
+					BrowserCommand::InvalidateReferenceFrames { first, last }
+				},
+				ClientEvent::Microphone { sequence, data } => BrowserCommand::Microphone { sequence, data },
+				ClientEvent::Stop => BrowserCommand::Stop,
+				ClientEvent::Control { kind, body } => BrowserCommand::Control { kind, body },
+			};
+			if commands.send(command).await.is_err() {
+				break;
+			}
+		}
+	});
+
+	StreamLink {
+		params: StreamParams {
+			codec: match video_format {
+				VideoFormat::H264 => VideoCodec::H264,
+				VideoFormat::Hevc => VideoCodec::Hevc,
+				VideoFormat::Av1 => VideoCodec::Av1,
+				VideoFormat::PyroWave => VideoCodec::Pyrowave,
+			},
+			hdr,
+			width,
+			height,
+			fps,
+			bitrate_kbps: (bitrate / 1000) as u32,
+			fec_percent,
+			audio_channels: audio_layout.channels as u8,
+			audio_streams: audio_layout.streams,
+			audio_coupled_streams: audio_layout.coupled_streams,
+			audio_mapping: audio_layout.mapping[..audio_layout.channels as usize].to_vec(),
+			audio_sample_rate,
+		},
+		video: Box::pin(video),
+		audio: Box::pin(audio),
+		events: Box::pin(events),
+		commands: commands_tx,
+	}
+}
+
+/// Read a box art image for the browser, as it is on disk: the page fits it in its tile. Only
+/// raster images that browsers show (an SVG could carry scripts).
+fn read_boxart(path: &Path) -> Option<(Vec<u8>, &'static str)> {
+	let path = shellexpand::full(&path.to_string_lossy()).ok()?.into_owned();
+	let bytes = std::fs::read(&path)
+		.inspect_err(|e| tracing::debug!("Failed to read box art at '{path}': {e}"))
+		.ok()?;
+	let content_type = match image::guess_format(&bytes).ok()? {
+		image::ImageFormat::Png => "image/png",
+		image::ImageFormat::Jpeg => "image/jpeg",
+		image::ImageFormat::WebP => "image/webp",
+		image::ImageFormat::Gif => "image/gif",
+		image::ImageFormat::Avif => "image/avif",
+		image::ImageFormat::Bmp => "image/bmp",
+		_ => return None,
+	};
+	Some((bytes, content_type))
 }
 
 #[cfg(test)]
@@ -1689,6 +2371,7 @@ mod tests {
 			command: vec!["/usr/bin/steam".to_string(), "steam://open/big picture".to_string()],
 			working_directory: Some(folder.path().to_path_buf()),
 			steam_integration: true,
+			host_gamepads: true,
 			pre_command: vec![vec!["echo".to_string(), "hi there".to_string()]],
 			env: BTreeMap::from([("MANGOHUD".to_string(), "1".to_string())]),
 			..Default::default()
@@ -1698,6 +2381,7 @@ mod tests {
 		assert_eq!(parsed.command, application.command);
 		assert_eq!(parsed.working_directory, application.working_directory);
 		assert!(parsed.steam_integration);
+		assert!(parsed.host_gamepads);
 		assert_eq!(parsed.pre_command, application.pre_command);
 		assert_eq!(parsed.env, application.env);
 
@@ -1722,22 +2406,72 @@ mod tests {
 	}
 
 	#[test]
-	fn faugus_scanner_forms_round_trip() {
-		let data_dir = tempfile::tempdir().unwrap();
-		let base = default_scanner("faugus").unwrap();
+	fn profiles_in_forms() {
+		let application = ApplicationConfig {
+			title: "Steam (Alice)".to_string(),
+			command: vec!["steam".to_string()],
+			profile: Some("alice".to_string()),
+			..Default::default()
+		};
+		let form = application_form(&application);
+		assert_eq!(form.profile, "alice");
+		let parsed = apply_application_form(&form, ApplicationConfig::default()).unwrap();
+		assert_eq!(parsed.profile.as_deref(), Some("alice"));
+
+		// Empty is no profile; a name that is not a folder name is refused.
+		for (text, expected) in [("", None), ("  bob ", Some("bob"))] {
+			let form = ApplicationForm {
+				profile: text.to_string(),
+				..form.clone()
+			};
+			let parsed = apply_application_form(&form, ApplicationConfig::default()).unwrap();
+			assert_eq!(parsed.profile.as_deref(), expected);
+		}
+		for text in ["../etc", "a/b", ".hidden"] {
+			let form = ApplicationForm {
+				profile: text.to_string(),
+				..form.clone()
+			};
+			assert!(
+				apply_application_form(&form, ApplicationConfig::default()).is_err(),
+				"{text}"
+			);
+		}
+
+		// Every scanner keeps its profile.
+		let library = tempfile::tempdir().unwrap();
+		let base = default_scanner("steam").unwrap();
 		let form = ScannerForm {
-			kind: "faugus".to_string(),
-			path: data_dir.path().display().to_string(),
-			include_hidden: true,
+			kind: "steam".to_string(),
+			path: library.path().display().to_string(),
+			profile: "alice".to_string(),
 			..scanner_form(&base)
 		};
 		let parsed = apply_scanner_form(&form, base).unwrap();
-		let ApplicationScannerConfig::Faugus(config) = &parsed else {
-			panic!("expected a Faugus scanner, got {parsed:?}");
+		assert_eq!(scanner_form(&parsed).profile, "alice");
+		let ApplicationScannerConfig::Steam(steam) = &parsed else {
+			panic!("expected a Steam scanner, got {parsed:?}");
 		};
-		assert_eq!(config.data_dir, data_dir.path());
-		assert!(config.include_hidden);
-		assert_eq!(config.command, ["faugus-launcher", "--game", "{game_id}"]);
-		assert!(scanner_form(&parsed).include_hidden);
+		assert_eq!(steam.profile.as_deref(), Some("alice"));
+
+		let config_dir = tempfile::tempdir().unwrap();
+		let base = default_scanner("heroic").unwrap();
+		let form = ScannerForm {
+			kind: "heroic".to_string(),
+			path: config_dir.path().display().to_string(),
+			profile: "alice".to_string(),
+			..scanner_form(&base)
+		};
+		let parsed = apply_scanner_form(&form, base.clone()).unwrap();
+		assert_eq!(parsed.profile(), Some("alice"));
+		assert_eq!(scanner_form(&parsed).profile, "alice");
+
+		// A path in the home folder must exist in the profile's home folder.
+		let form = ScannerForm {
+			path: "~/.config/heroic-not-in-the-profile".to_string(),
+			..form
+		};
+		let error = apply_scanner_form(&form, base).unwrap_err();
+		assert!(error.contains("in the profile \"alice\""), "{error}");
 	}
 }

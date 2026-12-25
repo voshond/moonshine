@@ -1,66 +1,113 @@
-![Moonshine](assets/banner-readme.png)
-
 [![CI](https://github.com/hgaiser/moonshine/actions/workflows/ci.yaml/badge.svg)](https://github.com/hgaiser/moonshine/actions)
 
 # Moonshine 🌙
 
-Moonshine lets you stream games from your PC to any device running [Moonlight](https://moonlight-stream.org/).
+**[hgaiser.github.io/moonshine](https://hgaiser.github.io/moonshine/)**
+
+Moonshine lets you stream games from your Linux PC to your phone, tablet, handheld, TV or another computer.
+Use it with [Nightjar](https://github.com/RamazanKara/nightjar) (recommended), with [Moonlight](https://moonlight-stream.org/), or [in the browser](#streaming-in-the-browser).
 Your keyboard, mouse, and controller inputs are sent back to the host so you can play games remotely as if you were sitting in front of it.
 
 ## Features
 
 - **Isolated streaming sessions**: Each stream runs in its own compositor, completely separate from your desktop environment. Your host PC can still be used for other things while you stream.
 - **No monitor required**: Works on headless servers — no HDMI dummy plug needed.
-- **Hardware video encoding**: H.264, H.265, and AV1 encoding using the GPU.
-- **HDR support**: True 10-bit HDR streaming for supported games.
+- **Hardware video encoding**: H.264, HEVC and AV1 on the GPU, and PyroWave for Nightjar and the browser.
+- **HDR**: HDR10 (10 bits, PQ) for games that support HDR.
 - **Full input support**: Mouse, keyboard, touchscreen, pen/stylus, and gamepad (including motion, touchpad, and haptics).
 - **Audio streaming**: Stereo and surround sound (5.1/7.1) with low-latency Opus encoding.
+- **Your game library**: Scanners find the games of Steam, Lutris, Heroic, the Epic Games Launcher, Bottles and Faugus, and your desktop applications.
+- **Gamepads per stream**: Each application runs in a sandbox that sees only the gamepads of its own stream.
+- **Web control panel**: Pair devices, manage applications, change settings and watch live stream statistics.
+- **Stream in the browser**: Play from the control panel in Chrome, Edge or Firefox, with nothing to install. On a fast network, the PyroWave codec gives the least delay.
+
+### More with Nightjar
+
+[Nightjar](https://github.com/RamazanKara/nightjar) is a free and open source client for Android, Windows, Linux, SteamOS, macOS, iOS, Apple TV and LG webOS. We recommend it, because Moonshine offers it functions that Moonlight does not have:
+
+- **Picture**: PyroWave for the least delay on a fast network, HDR10+ and Dolby Vision, and sharp coloured text without 4:4:4 hardware.
+- **Sound**: 7.1.4 and lossless audio, 7.1 surround on headphones, and a night mode.
+- **Mouse**: Your device draws the PC's cursor itself, so the pointer does not wait for the video.
+- **More devices**: Continue a running game on another device, or let guests join it.
+- **Clips**: Save the last moments of your game, or record it.
+- **Clipboard and files**: Share the clipboard, send files, and open shared folders.
+- **Control of the PC**: Pause the game, or put the PC to sleep, restart it or shut it down.
+- **Pairing with a QR code**, or with a one-time PIN.
+
+Some of these are off until you turn them on in Moonshine: see [TIPS.md](TIPS.md).
+
+![The Moonshine control panel during a stream](assets/control-panel.png)
+
+<details>
+<summary><b>More screenshots</b></summary>
+
+![The Applications page of the control panel](assets/control-panel-applications.png)
+![The Clients page of the control panel](assets/control-panel-clients.png)
+![The stream page of the control panel](assets/control-panel-play.png)
+
+</details>
 
 ## Requirements
 
-1. **Linux only**. Available as `.deb`, `.rpm`, Nix, AUR, and an install script for SteamOS. Tested on Arch Linux, but reported to work on other distributions too.
-1. **systemd**. Required for launching and managing application processes. Almost all modern Linux distributions include it by default.
+1. **Linux only**, x86_64, with glibc 2.39 or newer (for example Ubuntu 24.04+, Debian 13+, Fedora 40+).
+1. **bubblewrap and unprivileged user namespaces**, for the [sandbox](#sandbox) that every application runs in. The packages install bubblewrap; `moonshine healthcheck` checks both.
+1. **PipeWire and WirePlumber**: each stream runs its own, for the sound. The packages install them.
 1. **A GPU with Vulkan video encoding**. NVIDIA RTX, AMD RDNA2+, or Intel Arc.
-1. **Moonlight v6.0.0 or higher**. Compatibility with older versions or unofficial ports is not guaranteed.
+1. **A client**: [Nightjar](https://github.com/RamazanKara/nightjar#install) (recommended), Moonlight v6.0.0 or higher, or a browser. Older versions of Moonlight and its unofficial ports can have problems.
+
+## Quick start
+
+1. Install Moonshine with the [install script](#installation).
+2. Open the [control panel](#control-panel) at http://localhost:47990 .
+3. Install [Nightjar](https://github.com/RamazanKara/nightjar#install) on the device you want to play on.
+4. In Nightjar or Moonlight, select the host (or add it by its IP address). The client shows a PIN.
+5. Type the PIN on the Clients page of the control panel. For other ways to pair, such as a QR code, see [Pairing with a client](#pairing-with-a-client).
+6. Select Steam (or a game) in the client to start streaming.
 
 ## Installation
 
-### Arch
-
-The recommended method is to install through the AUR using:
-
-```
-yay -S moonshine-bin
-```
-
-After installing, follow the distro-agnostic [Enable the service](#enable-the-service) steps below.
-
-### Debian / Ubuntu (.deb)
-
-Download the latest `.deb` from the [releases page](https://github.com/hgaiser/moonshine/releases) and install it:
+Run the install script as your normal user (not with `sudo`). It asks for `sudo` when it needs it:
 
 ```sh
-sudo apt install ./moonshine_*.deb
+curl -fsSL https://github.com/hgaiser/moonshine/releases/latest/download/moonshine-install.sh | bash
 ```
 
-After installing, follow the [Enable the service](#enable-the-service) steps below.
+The script picks the installation method for your system:
 
-### Fedora / RHEL (.rpm)
+| System | Method |
+|---|---|
+| Arch, CachyOS, EndeavourOS, Manjaro, ... | The `moonshine-bin` AUR package, with `paru`, `yay` or `makepkg` |
+| Debian, Ubuntu, Linux Mint, Pop!_OS, ... | The release `.deb`, with `apt` |
+| Fedora, Nobara, ... | The release `.rpm`, with `dnf` |
+| Bazzite, Silverblue, Kinoite and other Fedora Atomic distros | The release `.rpm`, layered with `rpm-ostree` (reboot after install) |
+| SteamOS, and every other distro | The release tarball, unpacked into `/opt/moonshine` |
+| NixOS | Nothing: use the [NixOS module](#nixos) |
 
-Download the latest `.rpm` from the [releases page](https://github.com/hgaiser/moonshine/releases) and install it:
+It checks each download against the release's `SHA256SUMS`. It then offers to do the steps in [Enable the service](#enable-the-service) for you.
 
-```sh
-sudo dnf install ./moonshine-*.rpm
-```
+- **Upgrade**: run the script again. It keeps the method of the current installation.
+- **Uninstall**: `curl -fsSL https://github.com/hgaiser/moonshine/releases/latest/download/moonshine-install.sh | bash -s -- --uninstall`
+- **Preview**: add `--dry-run` to see the method and the commands, without changes.
+- **Choose the method**: add `--method aur|deb|rpm|ostree|opt`.
 
-The package's post-install scripts set up udev rules, kernel modules, and the `moonshine` group automatically.
-After installing, follow the [Enable the service](#enable-the-service) steps below.
+Run the script with `--help` for all options.
 
-### Nix
+### Manual installation
 
-On NixOS, use the `services.moonshine` module. It installs the package and handles everything in [Enable the service](#enable-the-service), so skip those steps.
+Download the package from the [releases page](https://github.com/hgaiser/moonshine/releases), install it, then do the steps in [Enable the service](#enable-the-service).
 
-Moonshine and its module are in nixpkgs:
+| System | Command |
+|---|---|
+| Arch | `yay -S moonshine-bin` |
+| Debian / Ubuntu | `sudo apt install ./moonshine_*.deb` |
+| Fedora / RHEL | `sudo dnf install ./moonshine-*.rpm` |
+| Fedora Atomic (Bazzite, Silverblue, ...) | `sudo rpm-ostree install ./moonshine-*.rpm`, then reboot |
+
+To build from source, see [BUILDING.md](BUILDING.md).
+
+### NixOS
+
+Moonshine and its `services.moonshine` module are in nixpkgs. The module does all the steps in [Enable the service](#enable-the-service), so skip them.
 
 ```nix
 services.moonshine = {
@@ -70,7 +117,7 @@ services.moonshine = {
   settings.application = [
     {
       title = "Steam";
-      command = [ "/run/current-system/sw/bin/steam" "steam://open/bigpicture" ];
+      command = [ "/run/current-system/sw/bin/steam" "-steamos3" "steam://open/bigpicture" ];
       steam_integration = true;
     }
   ];
@@ -80,119 +127,62 @@ services.moonshine = {
 ```
 
 See all options at [search.nixos.org](https://search.nixos.org/options?channel=unstable&query=services.moonshine).
-
-#### Alternative: compiling latest commit on NixOS
-
-This repository is also a flake that builds from the latest commit. Add it to your system flake's inputs and import its module. See [nix/README.md](nix/README.md) for details.
-
-The flake module replaces the nixpkgs one, and its options are slightly different: `openFirewall` instead of `firewallInterfaces`, a `uid` option you may need to set if the user's uid isn't declared in your config, and the user isn't added to `input` for you.
-
-The flake package (`nix profile install github:hgaiser/moonshine`) has only the binary, udev rules and Vulkan layer. It doesn't include the systemd unit, so on other distros use one of the native packages above.
-
-### Bazzite / Silverblue / Atomic distros
-
-On Fedora Atomic distros, download the `.rpm` from the [releases page](https://github.com/hgaiser/moonshine/releases) and layer it:
-
-```sh
-sudo rpm-ostree install ./moonshine-*.rpm
-sudo systemctl reboot
-```
-
-After reboot, follow the [Enable the service](#enable-the-service) steps below.
-
-### SteamOS
-
-Use the installer script:
-
-```sh
-curl -fsSL https://github.com/hgaiser/moonshine/releases/latest/download/moonshine-install.sh | bash
-```
-
-This deploys moonshine to `/opt/moonshine/` and configuration drop-ins to `/etc/`. The installer registers these files with SteamOS so they persist across atomic updates.
+This repository is also a flake that builds the latest commit. See [nix/README.md](nix/README.md).
 
 ### Enable the service
 
-These steps apply to every installation method above (the service is a systemd unit).
+The install script and the NixOS module do these steps for you. Do them yourself after a manual installation.
 
-1. **Enable user lingering**:
+1. **Enable user lingering**, so Moonshine can run applications when you are not logged in:
    ```sh
    sudo loginctl enable-linger $USER
    ```
-   This allows Moonshine to run applications in the user's session even when the user is not logged in (when running headless).
+   If you are always logged in when you stream, you can skip this step.
 
-   If your user is always logged in when you want to stream, you can skip this step.
-
-2. **Enable the service to start on boot and run immediately**:
+2. **Start the service now and on boot**:
    ```sh
    sudo systemctl enable --now moonshine@$USER
    ```
 
-3. **Gamepad support when streaming headless** (no active desktop session): add your user to the `input` group, then log out and back in (or reboot) for it to take effect:
+3. **Gamepad support when streaming headless** (no active desktop session): add your user to the `input` group, then log out and back in:
    ```sh
    sudo usermod -aG input $USER
    ```
-   Moonshine creates a virtual gamepad per streamed controller, and the streamed game must be able to read it. When streaming while a desktop session is active, your user is already granted access to input devices as the active seat, so this step is not needed there. Run `moonshine healthcheck` to verify — it reports an `input group` warning if the group is missing.
+   The streamed game must be able to read the virtual gamepads that Moonshine creates. With an active desktop session, your user already has this access, so you can skip this step.
 
-### Source
+### Open the firewall
 
-The following dependencies are required to build and run:
+If your computer has a firewall (CachyOS turns on `ufw` by default), open these ports for your local network only.
 
-```sh
-# Build dependencies
-sudo pacman -S --asdeps \
-   clang \
-   cmake \
-   jq \
-   libc++ \
-   rust
+> [!WARNING]
+> Do not open these ports to the internet, and do not forward them in your router. Moonshine is not made for public networks. To stream from outside your home, use a VPN: see [Security](#security).
 
-# Runtime dependencies
-sudo pacman -S \
-   gcc-libs \
-   glibc \
-   libevdev \
-   libxkbcommon \
-   mesa \
-   opus \
-   wayland \
-   xorg-xwayland
-```
+| Port | Protocol | Use |
+|---|---|---|
+| 47984, 47989 | TCP | Pairing and the list of applications |
+| 48010 | TCP | Start of the stream |
+| 47998 | UDP | Video |
+| 47999 | UDP | Control and input |
+| 48000 | UDP | Audio |
+| 48001 | UDP | Microphone (optional) |
+| 5353 | UDP | Automatic discovery (optional: you can also add the computer by its IP address) |
+| 47990 | TCP and UDP | [Control panel](#control-panel) and [browser stream](#streaming-in-the-browser) on other devices (optional) |
 
-Then build:
+For example, with `ufw`, for Nightjar and Moonlight. Replace `192.168.1.0/24` with the address range of your network:
 
 ```sh
-cargo build --release --workspace
-```
-
-Set up the environment:
-
-```sh
-# Install uinput/uhid kernel modules
-sudo install -Dm644 dist/moonshine-modules.conf /usr/lib/modules-load.d/moonshine.conf
-sudo modprobe uinput uhid
-
-# Install udev rules for input device access
-sudo install -Dm644 dist/60-moonshine.rules /usr/lib/udev/rules.d/60-moonshine.rules
-sudo udevadm control --reload-rules
-
-# Install ferriscope's Vulkan WSI layer for game rendering
-dist/install-wsi.sh   # builds as you, asks for sudo only to install
-```
-
-Then run:
-
-```sh
-cargo run --release -- /path/to/config.toml
+sudo ufw allow proto tcp from 192.168.1.0/24 to any port 47984,47989,48010 comment 'Moonshine'
+sudo ufw allow proto udp from 192.168.1.0/24 to any port 5353,47998,47999,48000,48001 comment 'Moonshine'
 ```
 
 ## Configuration
 
-A configuration file is created automatically if the path you provide doesn't exist.
-When using the AUR package, it defaults to `$XDG_CONFIG_HOME/moonshine/config.toml`.
+The service reads `~/.config/moonshine/config.toml`. Moonshine creates this file on the first start.
+The default configuration streams Steam Big Picture and finds your installed Steam games, so most users do not have to change anything.
 
 ### Control panel
 
-Moonshine has a web control panel at http://localhost:47990 . With it you can:
+Open the web control panel at http://localhost:47990 . With it you can:
 
 - See the stream that runs now, with live graphs of latency, bitrate and frame rate, and stop it.
 - See the health checks, and run them again.
@@ -200,228 +190,149 @@ Moonshine has a web control panel at http://localhost:47990 . With it you can:
 - Add and edit applications and scanners, and hide scanned applications from clients.
 - Change settings. Each setting shows if it applies now, at the next stream, or after a restart.
 - Read the logs, and download a report for bug reports.
+- Stream an application in this browser (see [Streaming in the browser](#streaming-in-the-browser)).
 
 The control panel writes its changes to `config.toml` and keeps your comments in place.
 By default, only this computer can open it. To open it from other devices, add their address range:
 
 ```toml
 [ui]
-port = 47990
 allowed_networks = ["127.0.0.1/32", "::1/128", "192.168.1.0/24"]
 ```
-
-The control panel only answers to an IP address, `localhost` or this computer's name. To open it through a reverse proxy at another name, add that name to `allowed_hosts`, and add the address of the proxy to `allowed_networks`:
-
-```toml
-[ui]
-allowed_networks = ["127.0.0.1/32", "::1/128", "100.64.0.0/10"]
-allowed_hosts = ["moonshine.example.com"]
-```
-
-The control panel then sees the address of the proxy, not the address of the browser. So anyone who can reach the proxy can open the control panel. Put authentication on the proxy, or only make it reachable from networks you trust.
 
 > [!WARNING]
 > Anyone who can open the control panel can add applications, which run commands as your user. Only add address ranges that you trust. The control panel has no password.
 
 Set `enabled = false` in the `[ui]` table to turn the control panel off.
+To open it through a reverse proxy, see [TIPS.md](TIPS.md#open-the-control-panel-through-a-reverse-proxy).
+
+### Streaming in the browser
+
+Select **Play** at the top of the control panel's menu, or open http://localhost:47990/play .
+It works in Chrome, Edge and Firefox.
+
+The advanced options set the resolution, frame rate, bitrate, HDR, video codec, audio channels and the captured mouse (raw for games, or accelerated for desktop work). By default, the stream uses the size of the screen, 60 fps and the bitrate that Moonlight would use. HDR, the codec and the audio are automatic: the stream uses what both this computer and the browser support.
+Turn on **Remember these options for this application** to use other options for one application, for example a lower resolution for a demanding game.
+**PyroWave** is a wavelet codec that the GPU encodes and the browser decodes with WebGPU, for the least delay. Nightjar supports it too, Moonlight does not. It needs 5 to 10 times the bitrate of the other codecs (about 125 Mb/s at 1080p60), so use it on a wired network. Select it in the advanced options, with full chroma (4:4:4) if you want sharp text.
+Only Chrome and Edge show HDR in HDR.
+**Show statistics** shows the frame rate, bitrate, decode time, round trip and loss on top of the stream; Ctrl+Alt+Shift+S shows or hides them during the stream.
+
+- The stream uses UDP port 47990: [open it in the firewall](#open-the-firewall).
+- From other devices, the page uses HTTPS with a self-signed certificate, so the browser warns the first time. To use your own, set `certificate` and `private_key` in `[ui]`.
+- To turn it off, set `streaming = false` in `[ui]`.
 
 ### Pairing with a client
 
-When you connect with Moonlight for the first time, it will show a PIN.
-Type it on the Clients page of the [control panel](#control-panel).
-A notification will also appear on the host that you can click to open the pairing page, or you can visit it manually at http://localhost:47989/pin .
+With Nightjar, you do not have to type a PIN on the host: select **Make a one-time PIN** on the Clients page of the control panel. Then scan the QR code with Nightjar, or copy the link into it. The code works once, for three minutes.
 
-You can also pair from the command line:
-
-```sh
-curl -X POST "http://localhost:47989/submit-pin" -d "uniqueid=0123456789ABCDEF&pin=<PIN>"
-```
+Besides the Clients page of the control panel (see [Quick start](#quick-start)), you can click the notification on the host, or open http://localhost:47989/pin , and type the PIN there.
+To pair without a browser, see [TIPS.md](TIPS.md#pair-a-client-from-the-command-line).
 
 ### Adding applications
 
-Each application runs in its own isolated streaming session. Add them to `config.toml` like this:
+Each application runs in its own isolated streaming session. Add them in the control panel, or in `config.toml`:
 
 ```toml
 [[application]]
 title = "Steam"
-boxart = "/path/to/steam.png"  # optional
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
+command = ["/usr/bin/steam", "-steamos3", "steam://open/bigpicture"]
 steam_integration = true
 ```
 
-- `title`: The name shown in Moonlight.
-- `boxart` (optional): Path to a cover image.
-- `command`: The command to run. First entry is the executable, the rest are arguments.
-- `working_directory` (optional): The directory to start the application in, for example a game that loads its data from the directory it runs in. `~` and environment variables are expanded, and the directory has to exist. The `pre_command` and `post_command` commands run there too. Defaults to your home directory.
-- `pre_command` (optional): Commands to run before launching the application. Each entry is a separate command, executed in order. Runs synchronously — the session waits for all to finish.
-- `steam_integration` (optional): Steam integration, as gamescope's `-e`; off by default. Turn it on for Steam (Big Picture), so its overlay and focus work. With it on, only Steam and Steam game windows can take focus, so leave it off for anything launched directly. With it off, Steam acts as on a desktop: its power menu has "Exit Big Picture Mode", not "Switch to Desktop". Games from the Steam application scanner have it on.
-- `post_command` (optional): Commands to run after the streaming session ends. Each entry is a separate command, executed in order. Runs synchronously — the server waits for all to finish.
-
-Example:
-
-```toml
-[[application]]
-title = "Steam"
-command = ["/usr/bin/steam", "steam://open/bigpicture"]
-steam_integration = true
-pre_command = [
-    ["/usr/bin/systemctl", "stop", "conflicting.service"],
-]
-post_command = [
-    ["/usr/bin/systemctl", "start", "conflicting.service"],
-]
-```
+See [SCANNERS.md](SCANNERS.md#applications) for all fields of an application, and [TIPS.md](TIPS.md) for practical recipes.
 
 ### Application scanners
 
-Scanners automatically detect installed applications so you don't have to add them manually.
+Scanners find installed applications, so you don't have to add them one by one:
 
-**Steam scanner** — finds all installed Steam games:
+- **Steam**: installed Steam games (on by default).
+- **Desktop**: applications from `.desktop` files.
+- **Lutris**, **Heroic**, **Epic Games Launcher**, **Bottles** and **Faugus**: games from these launchers.
 
 ```toml
 [[application_scanner]]
 type = "steam"
 library = "$HOME/.local/share/Steam"
-command = ["/usr/bin/steam", "-bigpicture", "steam://rungameid/{game_id}"]
+command = ["/usr/bin/steam", "-steamos3", "-bigpicture", "steam://rungameid/{game_id}"]
 ```
 
-**Desktop scanner** — finds applications from `.desktop` files:
+See [SCANNERS.md](SCANNERS.md#scanners) for the options of each scanner.
+
+### Sandbox
+
+Moonshine runs each application in a sandbox made with [bubblewrap](https://github.com/containers/bubblewrap):
+
+- A game sees only the gamepads of its own stream, not the computer's own controllers (unless the application has `host_gamepads = true`).
+- With the rules `60-moonshine.rules` and `72-moonshine-isolation.rules` installed (the packages do this), the desktop's user does not get the stream's gamepads either. Steam Input's virtual controllers stay in the stream too.
+- Stopping a stream stops every process of the application, also processes that run in the background. They get 5 seconds to exit (SIGTERM), then Moonshine kills them. See `stop_timeout_secs` below.
+- Applications can have a `profile`.
+- When systemd is installed, each sandbox gets its own systemd user manager and session bus, in a private `$XDG_RUNTIME_DIR`. Applications that run `systemctl --user`, such as `start-cosmic`, then work, and they do not change your desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service (the packaged `moonshine@.service` has them); without them, Moonshine logs a warning and the applications use the desktop's session bus.
+
+The sandbox is not a security boundary: it keeps well-behaved games away from the wrong controllers. Applications still see the rest of the filesystem.
+
+Settings in the `[sandbox]` table:
+
+- `devices`: more device nodes for the applications, if the sandbox hides them.
+- `hide`: files and folders that the applications do not see. A folder is empty in the sandbox. A file cannot be opened. Moonshine reads this when it launches an application, and skips paths that do not exist.
+- `stop_timeout_secs`: seconds that applications get to exit when a stream stops, before Moonshine kills them (default 5). Raise it for a game that saves when it exits. Clients and the control panel wait for the application to exit before they start the next stream.
 
 ```toml
-[[application_scanner]]
-type = "desktop"
-directories = [
-  "$HOME/.local/share/applications",
-  "/usr/share/applications",
-]
-include_terminal = false
-resolve_icons = true
+[sandbox]
+devices = ["/dev/uhid"]
+hide = ["~/.config/some-app"]
+stop_timeout_secs = 30
 ```
 
-**Lutris scanner** — finds all installed Lutris games:
+Without bubblewrap or unprivileged user namespaces (see [Requirements](#requirements)), Moonshine does not start; `moonshine healthcheck` shows the cause. On Ubuntu, the `.deb` installs an AppArmor profile that allows them.
+See [TIPS.md](TIPS.md#keep-the-streams-gamepads-away-from-the-desktop) for the details and [the requirements](TIPS.md#requirements-of-the-sandbox).
 
-```toml
-[[application_scanner]]
-type = "lutris"
-command = ["/usr/bin/lutris", "lutris:rungame/{slug}"]
-```
+## Troubleshooting
 
-Games are matched by their Lutris slug.
-Box art is automatically loaded from Lutris's `coverart/` directory when available.
-The default database path is `~/.local/share/lutris/pga.db`.
-You can override it with the `pga_db` option to point at a custom database location.
-
-**Heroic scanner** — finds all installed [Heroic Games Launcher](https://github.com/Heroic-Games-Launcher/HeroicGamesLauncher) games (Epic, GOG, Amazon and manually added games):
-
-```toml
-[[application_scanner]]
-type = "heroic"
-command = ["heroic", "--no-gui", "heroic://launch?appName={app_name}&runner={runner}"]
-```
-
-If you installed Heroic from Flathub, launch it through Flatpak instead:
-
-```toml
-[[application_scanner]]
-type = "heroic"
-command = [
-  "dbus-run-session", "--",
-  "flatpak", "run", "com.heroicgameslauncher.hgl",
-  "--no-gui", "heroic://launch?appName={app_name}&runner={runner}",
-]
-```
-
-The `dbus-run-session` prefix keeps the game inside Moonshine's compositor instead of on your desktop.
-See [TIPS.md](TIPS.md) for why Flatpak needs it.
-
-`{app_name}` is Heroic's internal game id and `{runner}` is the store it came from (`legendary` for Epic, `gog` for GOG, `nile` for Amazon, `sideload` for manually added games).
-Commands are resolved against Moonshine's own `PATH`, which under the packaged systemd service is systemd's default rather than your login shell's.
-A bare `heroic` therefore works for packages that install into `/usr/bin`, but not for an AppImage or anything under `~/.local/bin`; use an absolute path in those cases.
-Box art is automatically loaded from Heroic's `images-cache/` directory for any art Heroic has already downloaded.
-
-The default configuration directory is `~/.config/heroic`, falling back to `~/.var/app/com.heroicgameslauncher.hgl/config/heroic` when only the Flatpak is installed.
-You can override it with the `config_dir` option.
-
-**Bottles scanner** — finds games and applications in the [Bottles](https://github.com/bottlesdevs/Bottles) Library tab:
-
-```toml
-[[application_scanner]]
-type = "bottles"
-command = ["bottles-cli", "run", "-b", "{bottle}", "--program-id", "{program_id}"]
-umu_command = ["bottles-cli", "umu", "run", "--game", "{umu_game}"]
-```
-
-Only entries you added to Bottles' Library ("Add to Library" on a program) are exposed — not every program Bottles discovers. UMU entries appear once Bottles reports them as ready, and Steam shortcuts in the Library are skipped. `umu_command` is optional: without it, UMU entries are skipped.
-
-> **Limitation:** Bottles launches executables that live outside the bottle (e.g. on a separate game drive) through `wine start`, which exits immediately, so Moonshine ends the session shortly after launch. Games installed inside the bottle prefix are unaffected.
-
-`{bottle}` is the bottle's name, `{program_id}` the program's internal id, `{name}` the entry's display name, and `{umu_game}` the id of a game managed through Bottles' UMU integration.
-Commands are resolved against Moonshine's own `PATH`, so a bare `bottles-cli` only works for a natively installed Bottles. For Flatpak Bottles, see [TIPS.md](TIPS.md#run-flatpak-bottles-inside-moonshines-compositor).
-
-The default data directory is the first of `~/.local/share/bottles` and `~/.var/app/com.usebottles.bottles/data/bottles` that contains a `library.yml` — leftover data from an uninstalled native Bottles does not shadow the Flatpak install.
-You can override it with the `data_dir` option.
-
-Box art is automatically loaded from Bottles' grid images when available, falling back to the program's icon.
-
-**Faugus scanner** — finds the games in your [Faugus Launcher](https://github.com/Faugus/faugus-launcher) library:
-
-```toml
-[[application_scanner]]
-type = "faugus"
-command = ["faugus-launcher", "--game", "{game_id}"]
-```
-
-`{game_id}` is the game's Faugus id.
-Each game starts in the folder holding its executable (its `working_directory`), as it does when launched from Faugus' window: `faugus-launcher --game` on its own keeps the caller's directory, and some games quit right away when started anywhere else.
-Hidden games are skipped unless you set `include_hidden = true`, and so are games using Faugus' Steam runner, which hands the game to Steam and exits shortly after; the Steam scanner launches those.
-Box art is automatically loaded from the game's cover in Faugus when available, falling back to its banner and then its icon.
-
-If you installed Faugus from Flathub, launch it through Flatpak, with the same `dbus-run-session` prefix as for Heroic:
-
-```toml
-[[application_scanner]]
-type = "faugus"
-command = [
-  "dbus-run-session", "--",
-  "flatpak", "run", "--command=/app/bin/faugus-launcher", "io.github.Faugus.faugus-launcher",
-  "--game", "{game_id}",
-]
-```
-
-The default data directory is the first of `~/.local/share/faugus-launcher` and `~/.var/app/io.github.Faugus.faugus-launcher/data/faugus-launcher` that contains a `games.json`, followed by the same under `~/.config` and `~/.var/app/io.github.Faugus.faugus-launcher/config`, where older Faugus releases kept their library.
-You can override it with the `data_dir` option.
-
-## Tips & Tricks
-
-See [TIPS.md](TIPS.md) for practical recipes and workarounds.
+- Run `moonshine healthcheck` to check the GPU, codec support, sound, sandbox and ports. It reads `~/.config/moonshine/config.toml`; for another file, run `moonshine <file> healthcheck`.
+- Read the logs with `journalctl -u moonshine@$USER`, or on the Logs page of the control panel.
+- If an application does not start, see [Debug a failing application](TIPS.md#debug-a-failing-application).
+- When you report a bug, attach the report from the Logs page of the control panel.
 
 ## FAQ
 
 1. **How does this compare to [Sunshine](https://github.com/LizardByte/Sunshine)?**
-   - Sunshine supports more platforms and has more features overall. Moonshine is Linux-only.
-   - Moonshine runs each streaming session in its own isolated environment, separate from your desktop. This means your host PC stays usable while you stream, and it works without an active desktop session.
-2. **Can I use Moonshine to stream to two clients simultaneously?**
 
-   This is currently not a supported feature and not a focus of Moonshine. If you are interested in adding support for this, feel free to open an issue or discuss on [Discord](https://discord.com/invite/moonlight-stream-352065098472488960).
+   Sunshine supports more platforms and has more features. Moonshine is Linux-only, and runs each stream in its own compositor instead of capturing your desktop.
 
-3. **How do I run the healthcheck?**
+2. **Which client should I use?**
 
-   Run `moonshine healthcheck` to check GPU capabilities, codec support, and port availability. Pass `--config <path>` to also check configured ports and GPU preferences.
+   We recommend [Nightjar](#more-with-nightjar). Moonlight works too, with the functions that all GameStream hosts have.
+
+3. **Can I use Moonshine to stream to two clients simultaneously?**
+
+   Yes, if they play the same game: another paired device can join the running game, with up to four guests. Two different games at the same time are not supported. If you are interested in adding support for this, feel free to open an issue or discuss on [Discord](https://discord.com/invite/moonlight-stream-352065098472488960).
 
 ## Security
 
-Moonshine is **not designed for use on public networks**.
+Moonshine is **not designed for use on public networks**. **Do not expose Moonshine ports directly to the internet.**
 The underlying GameStream protocol has limitations that mean traffic is not fully encrypted at the application level.
 
 If you need to stream over the internet, use a VPN such as [Tailscale](https://tailscale.com/), [WireGuard](https://www.wireguard.com/), or [ZeroTier](https://www.zerotier.com/).
 
-**Do not expose Moonshine ports directly to the internet.**
+## Contributing
+
+Bug reports and pull requests are welcome on [GitHub](https://github.com/hgaiser/moonshine/issues).
+To build Moonshine yourself, see [BUILDING.md](BUILDING.md).
+See [CHANGELOG.md](CHANGELOG.md) for the changes in each release.
 
 ## Acknowledgement
 
+Moonshine's video codecs and its compositor are two projects of their own: [pixelforge](https://github.com/hgaiser/pixelforge) and [ferriscope](https://github.com/hgaiser/ferriscope).
 This wouldn't have been possible without the incredible work by the people behind the following projects:
 
 1. [Moonlight](https://moonlight-stream.org/), without it there would be no client for Moonshine.
-2. [Sunshine](https://github.com/LizardByte/Sunshine), which laid a lot of the groundwork for the host part of the API.
-3. [Inputtino](https://github.com/games-on-whales/inputtino), for a thorough implementation of input devices.
-4. [magic-mirror](https://github.com/colinmarc/magic-mirror), for inspiration of using Vulkan and a Wayland compositor for headless streaming.
+2. [Nightjar](https://github.com/RamazanKara/nightjar) and its host Rubylight, for the functions that go beyond GameStream.
+3. [Sunshine](https://github.com/LizardByte/Sunshine), which laid a lot of the groundwork for the host part of the API.
+4. [Inputtino](https://github.com/games-on-whales/inputtino), for a thorough implementation of input devices.
+5. [magic-mirror](https://github.com/colinmarc/magic-mirror), for inspiration of using Vulkan and a Wayland compositor for headless streaming.
+6. [gamescope](https://github.com/ValveSoftware/gamescope), which ferriscope, Moonshine's compositor, is a port of.
+7. [PyroWave](https://github.com/Themaister/pyrowave), the wavelet codec that pixelforge uses.
+
+## License
+
+Moonshine is licensed under the [BSD 2-Clause License](LICENSE).

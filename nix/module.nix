@@ -1,12 +1,4 @@
 # NixOS module for the Moonshine game streaming server.
-#
-# Runs moonshine as a *system* service on behalf of a regular user (upstream's
-# moonshine@.service template, with start-moonshine.sh's env bootstrapping done
-# declaratively), NOT as a systemd user unit: nixos-rebuild switch only manages
-# the lifecycle of system units — user units merely get a daemon-reload — so as
-# a user unit every change (including a new config store path in ExecStart)
-# would need a manual `systemctl --user restart moonshine`. As a system unit
-# the switch restarts it automatically whenever the unit or config changes.
 {
   config,
   lib,
@@ -26,8 +18,6 @@ let
   # self-signed TLS cert/key at the $HOME paths in the webserver config
   # ($HOME et al. are expanded by moonshine at runtime via shellexpand).
   configFile = settingsFormat.generate "moonshine-config.toml" cfg.settings;
-
-  runtimeDir = "/run/user/${toString cfg.uid}";
 
   # The Vulkan implicit-layer manifest on its own, for the driver path below.
   # Everything in hardware.graphics.extraPackages is merged into
@@ -50,9 +40,9 @@ in
       type = lib.types.str;
       example = "alice";
       description = ''
-        User to run moonshine as. Streamed applications are launched as
-        transient units inside this user's systemd instance, so it should be
-        the user whose Steam library / applications you want to stream.
+        User to run moonshine as. Streamed applications run as this user, in
+        a sandbox, so it should be the user whose Steam library / applications
+        you want to stream.
         Lingering is enabled for this user automatically.
       '';
     };
@@ -63,9 +53,8 @@ in
       defaultText = lib.literalExpression "config.users.users.<user>.uid";
       example = 1000;
       description = ''
-        Numeric uid of {option}`services.moonshine.user`, used to locate the
-        user's runtime dir (`/run/user/<uid>`) and session D-Bus socket, and
-        to order the service after `user@<uid>.service`. Only needs to be set
+        Numeric uid of {option}`services.moonshine.user`, used to order the
+        service after `user@<uid>.service`. Only needs to be set
         explicitly when the user's uid is allocated rather than declared
         (check with `id -u <user>`).
       '';
@@ -80,7 +69,7 @@ in
           application = [
             {
               title = "Steam";
-              command = [ "/run/current-system/sw/bin/steam" "steam://open/bigpicture" ];
+              command = [ "/run/current-system/sw/bin/steam" "-steamos3" "steam://open/bigpicture" ];
               steam_integration = true;
             }
           ];
@@ -111,10 +100,13 @@ in
       type = lib.types.bool;
       default = false;
       description = ''
-        Open the GameStream ports in the firewall: HTTP pairing/discovery,
-        HTTPS, and RTSP over TCP; video/control/audio over UDP. Port numbers
-        follow {option}`services.moonshine.settings` where set. Moonshine is
-        not designed for public networks — only enable this on a LAN or
+        Open Moonshine's ports in the firewall: HTTP pairing/discovery,
+        HTTPS, RTSP and the control panel over TCP; mDNS discovery, the
+        browser stream, and video/control/audio/microphone over UDP. Port
+        numbers follow {option}`services.moonshine.settings` where set. The
+        control panel and the browser stream still refuse other computers
+        until `settings.ui.allowed_networks` allows them. Moonshine is not
+        designed for public networks — only enable this on a LAN or
         VPN-facing firewall.
       '';
     };
@@ -123,6 +115,10 @@ in
   disabledModules = [ "services/networking/moonshine.nix" ];
 
   config = lib.mkIf cfg.enable {
+    warnings = lib.optional (config.systemd.services ? moonshine) ''
+      Move overrides from systemd.services.moonshine to systemd.services."moonshine@${cfg.user}".
+    '';
+
     assertions = [
       {
         assertion = cfg.uid != null;
@@ -160,25 +156,35 @@ in
       extraPackages = [ wsiLayer ];
     };
 
-    # Grants the `input` group + active-seat ACLs on /dev/uinput and
-    # /dev/uhid, which inputtino uses to create the virtual
-    # gamepad/keyboard/mouse.
+    # Grants the `input` group + active-seat ACLs on /dev/uhid, which Moonshine
+    # uses to create the virtual gamepads, and on /dev/uinput, which its uinput
+    # proxy uses for the devices that sandboxed applications create.
     services.udev.packages = [ cfg.package ];
 
-    # Group that opt-in users join so the suspend-inhibit polkit rule
-    # (shipped in the package) lets Moonshine hold a block-type sleep
-    # inhibitor. See TIPS.md. The rule itself needs no wiring here: nixpkgs
-    # builds polkit with --datadir=/run/current-system/sw/share and its module
-    # links /share/polkit-1 into the system path, so
+    # Loads uinput and gives /dev/uinput to the `uinput` group. Its rule runs
+    # after the package's, so on NixOS that group (not `input`) owns
+    # /dev/uinput; the active-seat ACL still applies.
+    hardware.uinput.enable = true;
+
+    # Group that the suspend-inhibit polkit rule (shipped in the package)
+    # allows to hold a block-type sleep inhibitor. The template grants it
+    # to the service, so the user does not have to join it:
+    # polkit gets the groups of the process from the D-Bus daemon. See TIPS.md.
+    # The rule itself needs no wiring here: nixpkgs builds polkit with
+    # --datadir=/run/current-system/sw/share and its module links
+    # /share/polkit-1 into the system path, so
     # share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules is picked up
-    # from environment.systemPackages above.
+    # from environment.systemPackages above. Without polkitd, logind refuses the
+    # inhibitor to every process that does not run as root.
+    security.polkit.enable = true;
     users.groups.moonshine = { };
 
-    # Virtual input backends used by inputtino (upstream ships this as a
-    # modules-load.d drop-in).
+    # Moonshine's virtual gamepads (upstream ships this as a modules-load.d
+    # drop-in). uinput comes from hardware.uinput above.
     boot.kernelModules = [
-      "uinput"
       "uhid"
+      # Moonshine's uinput proxy for applications in the sandbox.
+      "cuse"
     ];
 
     # Keep the user's systemd instance and its session D-Bus alive from boot,
@@ -186,50 +192,52 @@ in
     # upstream's `loginctl enable-linger` install step does.
     users.users.${cfg.user}.linger = true;
 
-    systemd.services.moonshine = {
-      description = "Moonshine game streaming server (Moonlight protocol)";
+    systemd.packages = [ cfg.package ];
+    systemd.services."moonshine@${cfg.user}" = {
+      overrideStrategy = "asDropin";
       wantedBy = [ "multi-user.target" ];
-      # The user manager owns the runtime dir, session bus, and the transient
-      # units moonshine launches apps as (moonshine-session.service).
+      # The user manager owns the runtime dir and the session bus, and its
+      # environment is the base of the applications' environment.
       requires = [ "user@${toString cfg.uid}.service" ];
       after = [ "user@${toString cfg.uid}.service" ];
       # The compositor spawns Xwayland (X11 games, i.e. most of Steam, run
       # under it) from the unit's PATH.
-      path = [ pkgs.xwayland ];
-      environment = {
-        MOONSHINE_LOG = cfg.logFilter;
-        # What the user manager would have provided, set by hand as in
-        # upstream's start-moonshine.sh: the Wayland socket goes in the
-        # runtime dir, and apps are launched via the user manager's D-Bus API.
-        XDG_RUNTIME_DIR = runtimeDir;
-        DBUS_SESSION_BUS_ADDRESS = "unix:path=${runtimeDir}/bus";
-      };
+      # bubblewrap: Moonshine starts every application in a sandbox.
+      # pipewire and wireplumber: each session runs its own, for its audio.
+      path = [
+        pkgs.xwayland
+        pkgs.bubblewrap
+        pkgs.pipewire
+        pkgs.wireplumber
+      ];
+      environment.MOONSHINE_LOG = cfg.logFilter;
       serviceConfig = {
-        User = cfg.user;
-        # /dev/dri render nodes are video-group on NixOS. The `input` group is
-        # deliberately NOT granted here: it only helps moonshine's own access
-        # to /dev/uinput, not the streamed games, which moonshine launches via
-        # the user's systemd manager and which get only the user's real groups.
-        # Headless users who want gamepads must add the user to `input`.
-        SupplementaryGroups = [
-          "video"
+        # Replace the template's per-user config path with the generated TOML.
+        ExecStart = [
+          ""
+          "${lib.getExe' cfg.package "start-moonshine.sh"} ${configFile}"
         ];
-        ExecStart = "${lib.getExe cfg.package} ${configFile}";
+        # The template grants moonshine. Add render access without giving
+        # sandboxed games access to all input devices.
+        SupplementaryGroups = [ "video" ];
         Restart = "on-failure";
-        RestartSec = 5;
       };
     };
 
     networking.firewall = lib.mkIf cfg.openFirewall {
       allowedTCPPorts = [
+        (cfg.settings.ui.port or 47990)
         (cfg.settings.webserver.port_https or 47984)
         (cfg.settings.webserver.port or 47989)
         (cfg.settings.stream.port or 48010)
       ];
       allowedUDPPorts = [
+        5353
+        (cfg.settings.ui.port or 47990)
         (cfg.settings.stream.video.port or 47998)
         (cfg.settings.stream.control.port or 47999)
         (cfg.settings.stream.audio.port or 48000)
+        (cfg.settings.stream.audio.microphone_port or 48001)
       ];
     };
   };

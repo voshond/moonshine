@@ -34,6 +34,9 @@ pub struct HealthReport {
 	pub all_fatal_passed: bool,
 	pub supported_codecs: u32,
 	pub hdr_supported: bool,
+	/// Whether the GPU runs PyroWave, which only the browser stream offers. Kept out of
+	/// `supported_codecs`, which Moonlight clients see.
+	pub pyrowave_supported: bool,
 	pub dma_buf_supported: bool,
 	pub gpu_name: String,
 	pub duration: Duration,
@@ -48,6 +51,7 @@ pub struct HealthReport {
 pub struct Capabilities {
 	pub supported_codecs: u32,
 	pub hdr_supported: bool,
+	pub pyrowave_supported: bool,
 	pub dma_buf_supported: bool,
 	pub gpu_name: String,
 }
@@ -65,6 +69,21 @@ pub const CODEC_HEVC_REXT_8444: u32 = 0x00080000;
 pub const CODEC_HEVC_REXT_10444: u32 = 0x00100000;
 pub const CODEC_AV1_HIGH_8444: u32 = 0x00200000;
 pub const CODEC_AV1_HIGH_10444: u32 = 0x00400000;
+// PyroWave, as Nightjar reads it from `ServerCodecModeSupport`.
+pub const CODEC_PYROWAVE: u32 = 0x00800000;
+pub const CODEC_PYROWAVE_444: u32 = 0x01000000;
+pub const CODEC_PYROWAVE_MAIN10: u32 = 0x02000000;
+pub const CODEC_PYROWAVE_MAIN10_444: u32 = 0x04000000;
+
+/// The PyroWave bits of `ServerCodecModeSupport`: 8-bit with a GPU that runs PyroWave, 10-bit
+/// with HDR as well.
+pub fn pyrowave_codecs(pyrowave_supported: bool, hdr_supported: bool) -> u32 {
+	match (pyrowave_supported, hdr_supported) {
+		(false, _) => 0,
+		(true, false) => CODEC_PYROWAVE | CODEC_PYROWAVE_444,
+		(true, true) => CODEC_PYROWAVE | CODEC_PYROWAVE_444 | CODEC_PYROWAVE_MAIN10 | CODEC_PYROWAVE_MAIN10_444,
+	}
+}
 
 impl HealthReport {
 	fn add(&mut self, name: &'static str, outcome: CheckOutcome, message: String, duration_ms: u64) {
@@ -215,6 +234,7 @@ pub fn probe_capabilities(config: Option<&Config>, gpu: &GpuContext) -> Capabili
 		all_fatal_passed: true,
 		supported_codecs: 0,
 		hdr_supported: false,
+		pyrowave_supported: false,
 		dma_buf_supported: false,
 		gpu_name: String::new(),
 		duration: Duration::ZERO,
@@ -225,6 +245,7 @@ pub fn probe_capabilities(config: Option<&Config>, gpu: &GpuContext) -> Capabili
 	Capabilities {
 		supported_codecs: report.supported_codecs,
 		hdr_supported: report.hdr_supported,
+		pyrowave_supported: report.pyrowave_supported,
 		dma_buf_supported: report.dma_buf_supported,
 		gpu_name: report.gpu_name,
 	}
@@ -257,9 +278,18 @@ fn run_gpu_checks(report: &mut HealthReport, gpu_config: &Option<String>, gpu: &
 	}
 }
 
+/// Whether the port check binds the configured ports.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PortCheck {
+	/// Bind each port to find conflicts. Use this before the server listens.
+	Probe,
+	/// Do not bind. Use this while the server runs: it holds the ports itself.
+	Skip,
+}
+
 /// Run all checks. The GPU probes use `gpu`'s Vulkan objects, the ones the
 /// sessions use.
-pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthReport {
+pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortCheck) -> HealthReport {
 	let started = Instant::now();
 
 	let gpu_config = config.map(|c| c.compositor.gpu.clone()).unwrap_or(None);
@@ -269,6 +299,7 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 		all_fatal_passed: true,
 		supported_codecs: 0,
 		hdr_supported: false,
+		pyrowave_supported: false,
 		dma_buf_supported: false,
 		gpu_name: String::new(),
 		duration: Duration::ZERO,
@@ -282,13 +313,18 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 
 	check_xwayland(&mut report);
 	check_xdg_runtime(&mut report);
-	check_inhibit(&mut report);
+	if config.is_none_or(|config| config.inhibit_sleep) {
+		check_inhibit(&mut report);
+	}
 	check_kcmp(&mut report);
 
 	// --- Ports (requires config) ---
 
 	if let Some(config) = config {
-		check_ports(&mut report, config);
+		match ports {
+			PortCheck::Probe => check_ports(&mut report, config),
+			PortCheck::Skip => report_ports_in_use(&mut report, config),
+		}
 	}
 
 	check_uinput(&mut report);
@@ -298,6 +334,8 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext) -> HealthRepor
 	if let Some(config) = config {
 		check_dirs(&mut report, config);
 	}
+	check_sandbox(&mut report);
+	check_audio_server(&mut report);
 
 	report.duration = started.elapsed();
 	report
@@ -684,6 +722,12 @@ fn check_codecs(report: &mut HealthReport, context: Option<&VideoContext>) {
 
 	report.supported_codecs = supported;
 
+	// PyroWave runs on compute shaders, for the browser stream and Nightjar clients.
+	report.pyrowave_supported = ctx.supports_pyrowave();
+	if report.pyrowave_supported {
+		names.push("PyroWave (browser and Nightjar)");
+	}
+
 	if names.is_empty() {
 		report.add_failed(
 			"Codecs",
@@ -905,6 +949,88 @@ fn check_inhibit(report: &mut HealthReport) {
 	);
 }
 
+/// Where the gamepad isolation rule can be installed.
+const ISOLATION_RULE_PATHS: &[&str] = &[
+	"/usr/lib/udev/rules.d/72-moonshine-isolation.rules",
+	"/etc/udev/rules.d/72-moonshine-isolation.rules",
+	"/run/udev/rules.d/72-moonshine-isolation.rules",
+];
+
+/// The application sandbox: bubblewrap and a test sandbox (fatal, as every application runs in a
+/// sandbox), the udev rule that keeps the session's pads from the desktop's user, and the
+/// `moonshine` group that rule gives them to.
+/// Each session runs a PipeWire and a WirePlumber of its own: the applications' audio server.
+fn check_audio_server(report: &mut HealthReport) {
+	let start = Instant::now();
+	match crate::session::stream::audio::pipewire::daemon::check_wireplumber() {
+		Ok((major, minor, patch)) => report.add_passed(
+			"Audio server",
+			format!("pipewire and WirePlumber {major}.{minor}.{patch} are installed"),
+			start.elapsed().as_millis() as u64,
+		),
+		Err(e) => report.add_failed(
+			"Audio server",
+			format!(
+				"  {e}. Each session runs its own pipewire and wireplumber for the applications' audio.\n  \
+				 Debian/Ubuntu: `sudo apt install pipewire wireplumber`\n  \
+				 Fedora: `sudo dnf install pipewire wireplumber`\n  \
+				 Arch: `sudo pacman -S pipewire wireplumber`"
+			),
+			start.elapsed().as_millis() as u64,
+		),
+	}
+}
+
+fn check_sandbox(report: &mut HealthReport) {
+	let start = Instant::now();
+	let elapsed = |start: Instant| start.elapsed().as_millis() as u64;
+
+	let bwrap = match crate::sandbox::check() {
+		Ok(bwrap) => bwrap,
+		Err(e) => {
+			report.add_failed("Sandbox", format!("  {e}"), elapsed(start));
+			return;
+		},
+	};
+	report.add_passed(
+		"Sandbox",
+		format!("bubblewrap works ({})", bwrap.display()),
+		elapsed(start),
+	);
+
+	let start = Instant::now();
+	if !ISOLATION_RULE_PATHS.iter().any(|path| Path::new(path).exists()) {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule 72-moonshine-isolation.rules is not installed. Games in the sandbox see only the stream's gamepads, but the desktop's user also gets them.\n  Install dist/72-moonshine-isolation.rules to /etc/udev/rules.d/ and run `sudo udevadm control --reload`.".into(),
+			elapsed(start),
+		);
+		return;
+	}
+	let in_group = group_gid("moonshine").is_some_and(|gid| {
+		// SAFETY: getgroups with a buffer that is large enough (asked first).
+		let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+		let mut groups = vec![0 as libc::gid_t; count.max(0) as usize];
+		let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+		groups.truncate(count.max(0) as usize);
+		// SAFETY: plain syscalls.
+		groups.contains(&gid) || unsafe { libc::getegid() } == gid || unsafe { libc::getgid() } == gid
+	});
+	if in_group {
+		report.add_passed(
+			"Gamepad isolation",
+			"The rule is installed, and Moonshine runs in the moonshine group".into(),
+			elapsed(start),
+		);
+	} else {
+		report.add_warn(
+			"Gamepad isolation",
+			"  The rule gives the stream's gamepads to the moonshine group, but Moonshine does not run in it, so games cannot open them.\n  The service runs with the group. When you run Moonshine yourself, add your user to it: `sudo usermod -aG moonshine $USER` (then the desktop's games also get the stream's gamepads).".into(),
+			elapsed(start),
+		);
+	}
+}
+
 fn check_kcmp(report: &mut HealthReport) {
 	/// Explains the fallback when `kcmp(2)` is unavailable.
 	const FALLBACK: &str = "  The DMA-BUF import cache compares inode numbers instead (needs Linux 5.3 or later).";
@@ -955,6 +1081,21 @@ fn check_kcmp(report: &mut HealthReport) {
 // ---------------------------------------------------------------------------
 // Ports
 // ---------------------------------------------------------------------------
+
+/// Report the configured ports as held by the running server. Binding them
+/// again would always fail.
+fn report_ports_in_use(report: &mut HealthReport, config: &Config) {
+	let message = format!(
+		"Moonshine is listening: HTTP({}), HTTPS({}), RTSP({}), Video UDP({}), Audio UDP({}), Control UDP({})",
+		config.webserver.port,
+		config.webserver.port_https,
+		config.stream.port,
+		config.stream.video.port,
+		config.stream.audio.port,
+		config.stream.control.port,
+	);
+	report.add_passed("Ports", message, 0);
+}
 
 fn check_ports(report: &mut HealthReport, config: &Config) {
 	let start = Instant::now();
@@ -1016,7 +1157,7 @@ fn check_uinput(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uinput: {e}\n  \
 					 The uinput module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)
@@ -1045,7 +1186,7 @@ fn check_uhid(report: &mut HealthReport) {
 				format!(
 					"  Cannot access /dev/uhid: {e}\n  \
 					 The uhid module is loaded, so this is a permissions problem.\n  \
-					 Ensure the udev rules are installed: /usr/lib/udev/rules.d/60-moonshine.rules\n  \
+					 Ensure the udev rules are installed: 60-moonshine.rules in /etc/udev/rules.d/ (or /usr/lib/udev/rules.d/ from a package)\n  \
 					 And that your user is in the 'input' group: `sudo usermod -aG input $USER`\n  \
 					 Then log out and back in (or reboot)."
 				)

@@ -24,12 +24,20 @@ contents:
     dst: /usr/bin/moonshine-gamescope
   - src: ./dist/60-moonshine.rules
     dst: /usr/lib/udev/rules.d/60-moonshine.rules
+  - src: ./dist/72-moonshine-isolation.rules
+    dst: /usr/lib/udev/rules.d/72-moonshine-isolation.rules
+  - src: ./dist/moonshine.apparmor
+    dst: /etc/apparmor.d/moonshine
+    type: config|noreplace
+    packager: deb
   - src: ./dist/moonshine-modules.conf
     dst: /usr/lib/modules-load.d/moonshine.conf
   - src: ./dist/moonshine@.service
     dst: /usr/lib/systemd/system/moonshine@.service
   - src: ./dist/50-moonshine-inhibit-sleep.rules
     dst: /usr/share/polkit-1/rules.d/50-moonshine-inhibit-sleep.rules
+  - src: ./dist/51-moonshine-power.rules
+    dst: /usr/share/polkit-1/rules.d/51-moonshine-power.rules
   - src: ./dist/moonshine-sysusers.conf
     dst: /usr/lib/sysusers.d/moonshine.conf
   # ferriscope's WSI layer, staged by dist/install-wsi.sh.
@@ -56,21 +64,31 @@ overrides:
     depends:
       - libc6
       - libopus0
-      - libevdev2
       - libxkbcommon0
       - libgbm1
       - libstdc++6
       - libgcc-s1
       - libwayland-client0
+      - libpipewire-0.3-0t64 | libpipewire-0.3-0
       - xwayland
+      # Moonshine starts every application in a bubblewrap sandbox.
+      - bubblewrap
+      # Each session runs its own PipeWire and WirePlumber for its audio.
+      - pipewire
+      - wireplumber
   rpm:
     depends:
       - glibc
       - opus
-      - libevdev
       - libxkbcommon
       - mesa-libgbm
       - libstdc++
       - libgcc
       - libwayland-client
+      - pipewire-libs
       - xorg-x11-server-Xwayland
+      # Moonshine starts every application in a bubblewrap sandbox.
+      - bubblewrap
+      # Each session runs its own PipeWire and WirePlumber for its audio.
+      - pipewire
+      - wireplumber

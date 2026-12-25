@@ -15,6 +15,8 @@ pub struct Snapshot {
 	pub pairing: PairingInfo,
 	pub devices: Vec<DeviceInfo>,
 	pub applications: Vec<ApplicationInfo>,
+	/// What a client can stream: the configured and the scanned applications, as Moonlight sees them.
+	pub library: Vec<LibraryApplication>,
 	pub scanners: Vec<ScannerInfo>,
 	/// The kinds of scanner that can be added.
 	pub scanner_kinds: Vec<ScannerKind>,
@@ -23,6 +25,26 @@ pub struct Snapshot {
 	pub settings: Vec<Setting>,
 	/// Labels of saved settings that take effect after a restart.
 	pub restart_needed: Vec<String>,
+	/// The profiles on disk and in the configuration.
+	pub profiles: Vec<ProfileInfo>,
+	/// Whether the page opens its guide at start.
+	pub show_guide: bool,
+}
+
+/// A profile: a home folder of its own for applications in the sandbox.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ProfileInfo {
+	pub name: String,
+	/// The profile's folder.
+	pub path: String,
+	/// Whether the folder exists. A profile in the configuration gets its folder at its first launch.
+	pub exists: bool,
+	/// Bytes on disk, when known. Moonshine measures the profiles in the background.
+	pub size: Option<u64>,
+	/// The applications and scanners that use the profile.
+	pub used_by: Vec<String>,
+	/// Whether the running session uses the profile.
+	pub in_use: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -32,6 +54,8 @@ pub struct ServerInfo {
 	pub gpu: String,
 	pub codecs: Vec<String>,
 	pub hdr: bool,
+	/// Whether the control panel can stream to the browser (`[ui] streaming`).
+	pub browser_streaming: bool,
 	pub address: String,
 	pub config_path: String,
 	/// When Moonshine started.
@@ -53,6 +77,8 @@ pub struct SessionInfo {
 	/// The negotiated video stream, once it runs.
 	pub stream: Option<StreamStart>,
 	pub started: u64,
+	/// Whether a browser can attach to the session again: a browser streamed it and went away.
+	pub browser_rejoin: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -76,12 +102,36 @@ pub struct HealthCheck {
 pub struct PairingInfo {
 	pub enabled: bool,
 	pub requests: Vec<PairingRequestInfo>,
+	/// The one-time PIN that waits, if any.
+	pub one_time: Option<OneTimePinInfo>,
+}
+
+/// A one-time PIN, for Nightjar's one-time PIN pairing and its pairing links.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OneTimePinInfo {
+	pub pin: String,
+	pub passphrase: String,
+	/// When it stops working, in Unix seconds.
+	pub expires: u64,
+	/// A pairing link and its QR code (SVG) for each address of this computer.
+	pub links: Vec<PairingLinkInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct PairingLinkInfo {
+	pub address: String,
+	pub link: String,
+	pub qr_svg: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PairingRequestInfo {
 	pub id: String,
 	pub since: u64,
+	/// The name the device sent for itself; empty when it sent none.
+	pub name: String,
+	/// Where the request came from; empty when unknown.
+	pub address: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -92,6 +142,20 @@ pub struct DeviceInfo {
 	pub paired_at: Option<u64>,
 	pub last_seen: Option<u64>,
 	pub streaming: bool,
+	/// What the device may do: Apollo's permission bits, which Nightjar reads too.
+	pub permissions: u32,
+	/// The profile that Steam uses for this device; empty for the application's own.
+	pub steam_profile: String,
+}
+
+/// An application that a client can stream.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct LibraryApplication {
+	/// The ID that Moonlight uses.
+	pub id: i32,
+	pub title: String,
+	/// Whether the application has box art (served at `/api/boxart?id=`).
+	pub boxart: bool,
 }
 
 /// An application from the configuration file.
@@ -122,6 +186,12 @@ pub struct ApplicationForm {
 	pub post_command: String,
 	/// Environment variables, one `NAME=value` for each line.
 	pub env: String,
+	/// The profile (its own home folder), or empty for none.
+	#[serde(default)]
+	pub profile: String,
+	/// Whether the application also gets the computer's own controllers.
+	#[serde(default)]
+	pub host_gamepads: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -141,7 +211,7 @@ pub struct ScannedApplication {
 /// A scanner as the form edits it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScannerForm {
-	/// `steam`, `desktop`, `lutris`, `heroic`, `bottles` or `faugus`.
+	/// `steam`, `desktop`, `lutris`, `heroic`, `epic`, `bottles` or `faugus`.
 	pub kind: String,
 	/// What the scanner reads: one path, or one folder for each line for desktop entries.
 	pub path: String,
@@ -154,6 +224,9 @@ pub struct ScannerForm {
 	pub pre_command: String,
 	pub post_command: String,
 	pub env: String,
+	/// Steam only: the profile whose Steam the scanner reads, or empty for none.
+	#[serde(default)]
+	pub profile: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -196,6 +269,9 @@ pub struct Setting {
 	pub placeholder: Option<String>,
 	/// Whether the setting is in a collapsed group.
 	pub advanced: bool,
+	/// Shown, but only config.toml can change it.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub read_only: bool,
 }
 
 /// One value of a `choice` setting.
@@ -216,15 +292,31 @@ pub enum Action {
 		id: String,
 		pin: String,
 	},
+	/// End a pairing request without pairing its device.
+	DenyPairing {
+		id: String,
+	},
 	SetPairing {
 		enabled: bool,
 	},
+	CreateOneTimePin,
+	CancelOneTimePin,
 	RenameDevice {
 		fingerprint: String,
 		name: String,
 	},
 	UnpairDevice {
 		fingerprint: String,
+	},
+	/// Set what a paired device may do (Apollo's permission bits).
+	SetPermissions {
+		fingerprint: String,
+		permissions: u32,
+	},
+	/// Set the profile that Steam uses for a paired device; empty for the application's own.
+	SetSteamProfile {
+		fingerprint: String,
+		profile: String,
 	},
 	SaveApplication {
 		index: Option<usize>,
@@ -249,6 +341,13 @@ pub enum Action {
 	},
 	RunHealthCheck,
 	Restart,
+	DeleteProfile {
+		name: String,
+	},
+	/// Set whether the page opens its guide at start.
+	SetGuide {
+		enabled: bool,
+	},
 }
 
 /// The video stream as negotiated with the client.

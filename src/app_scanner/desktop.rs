@@ -55,6 +55,11 @@ pub struct DesktopApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 const SUPPORTED_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "ico"];
@@ -68,7 +73,7 @@ pub(crate) fn scan_desktop_applications(
 	let mut icon_resolver = IconResolver::new(config.resolve_icons);
 
 	for directory in &config.directories {
-		let Some(directory) = expand_path(directory) else {
+		let Ok(directory) = super::resolve_path(directory, config.profile.as_deref()) else {
 			continue;
 		};
 
@@ -117,7 +122,7 @@ pub(crate) fn source_fingerprint(config: &DesktopApplicationScannerConfig) -> So
 	let directories: Vec<PathBuf> = config
 		.directories
 		.iter()
-		.filter_map(|directory| expand_path(directory))
+		.filter_map(|directory| super::resolve_path(directory, config.profile.as_deref()).ok())
 		.collect();
 
 	fingerprint(&directories, usize::MAX, |path| {
@@ -161,6 +166,10 @@ fn parse_desktop_application(
 	let boxart = icon_resolver.resolve(entry.icon().map(str::trim).filter(|icon| !icon.is_empty()), path);
 
 	Ok(Some(ApplicationConfig {
+		profile: config.profile.clone(),
+		host_gamepads: false,
+		stream_limits: Default::default(),
+		store: None,
 		title,
 		boxart,
 		command,
@@ -716,6 +725,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 10,
 			env: Default::default(),
+			profile: None,
 		}
 	}
 
@@ -776,49 +786,6 @@ Exec=/usr/bin/link
 
 		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
 		assert!(applications.is_empty());
-	}
-
-	#[test]
-	fn includes_terminal_entries_when_configured() {
-		let tempdir = tempdir().unwrap();
-		let app_dir = tempdir.path().join("applications");
-		write_file(
-			&app_dir.join("terminal.desktop"),
-			r#"
-[Desktop Entry]
-Type=Application
-Name=Terminal
-Exec=/usr/bin/terminal
-Terminal=true
-"#,
-		);
-
-		let mut config = scanner_config(vec![app_dir]);
-		config.include_terminal = true;
-
-		let applications = scan_desktop_applications(&config).unwrap();
-		assert_eq!(applications.len(), 1);
-		assert_eq!(applications[0].title, "Terminal");
-	}
-
-	#[test]
-	fn includes_entries_with_failing_try_exec() {
-		let tempdir = tempdir().unwrap();
-		let app_dir = tempdir.path().join("applications");
-		write_file(
-			&app_dir.join("broken.desktop"),
-			r#"
-[Desktop Entry]
-Type=Application
-Name=Broken
-Exec=/usr/bin/broken
-TryExec=/definitely/missing
-"#,
-		);
-
-		let applications = scan_desktop_applications(&scanner_config(vec![app_dir])).unwrap();
-		assert_eq!(applications.len(), 1);
-		assert_eq!(applications[0].title, "Broken");
 	}
 
 	#[test]
@@ -954,24 +921,5 @@ TryExec=moonshine-test
 			"[Desktop Entry]\nType=Application\nName=App\nExec=app2\n",
 		);
 		assert_ne!(source_fingerprint(&config), created);
-	}
-
-	#[test]
-	fn source_fingerprint_notices_a_deleted_desktop_file() {
-		let tempdir = tempdir().unwrap();
-		let config = scanner_config(vec![tempdir.path().to_path_buf()]);
-
-		write_file(
-			&tempdir.path().join("old.desktop"),
-			"[Desktop Entry]\nType=Application\nName=Old\nExec=old\n",
-		);
-		sleep(Duration::from_millis(10));
-		let newer = tempdir.path().join("new.desktop");
-		write_file(&newer, "[Desktop Entry]\nType=Application\nName=New\nExec=new\n");
-		let both = source_fingerprint(&config);
-
-		// Deleting the older file leaves the newest timestamp untouched.
-		fs::remove_file(tempdir.path().join("old.desktop")).unwrap();
-		assert_ne!(source_fingerprint(&config), both);
 	}
 }

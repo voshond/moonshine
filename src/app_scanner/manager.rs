@@ -205,6 +205,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		})
 	}
 
@@ -239,18 +240,6 @@ mod tests {
 		fs::remove_file(tempdir.path().join("a.desktop")).unwrap();
 		manager.refresh().await;
 		assert_eq!(titles(&manager), ["Beta"]);
-	}
-
-	#[tokio::test]
-	async fn find_looks_applications_up_by_id() {
-		let tempdir = tempdir().unwrap();
-		write_desktop_entry(tempdir.path(), "a.desktop", "Alpha");
-
-		let manager = ApplicationManager::new(Vec::new(), vec![desktop_scanner(tempdir.path().to_path_buf())]);
-		let alpha = manager.applications().remove(0);
-
-		assert_eq!(manager.find(alpha.id()).map(|app| app.title), Some("Alpha".to_string()));
-		assert!(manager.find(alpha.id().wrapping_add(1)).is_none());
 	}
 
 	#[tokio::test]

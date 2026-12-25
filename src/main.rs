@@ -16,7 +16,7 @@ use moonshine::config::Config;
 use moonshine::discovery::MdnsDiscovery;
 use moonshine::gpu::GpuContext;
 use moonshine::rtsp::RtspServer;
-use moonshine::session::manager::SessionManager;
+use moonshine::session::manager::{SessionManager, SessionSettings};
 use moonshine::webserver::Webserver;
 
 #[derive(Parser, Debug)]
@@ -49,8 +49,41 @@ fn default_config_path() -> PathBuf {
 	}
 }
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> Result<(), ()> {
+fn main() -> Result<(), ()> {
+	// The sandbox's helper processes are this binary too. They must start before any thread does.
+	moonshine::sandbox::run_helper_if_requested();
+
+	let runtime = tokio::runtime::Builder::new_multi_thread()
+		.enable_all()
+		.build()
+		.map_err(|e| eprintln!("Failed to start the async runtime: {e}"))?;
+	let end = runtime.block_on(run());
+
+	// Aborted tasks release what they hold on the runtime's threads, the Vulkan instances
+	// too. Wait for those threads: a driver that unloads while `exit` runs crashes.
+	runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+
+	match end? {
+		End::Exit(code) => std::process::exit(code),
+		#[cfg(feature = "ui")]
+		End::Restart => {
+			restart();
+			std::process::exit(1);
+		},
+	}
+}
+
+/// How long the runtime's threads get to stop. Only a blocking task that hangs needs it all.
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What the process does after [`run`].
+enum End {
+	Exit(i32),
+	#[cfg(feature = "ui")]
+	Restart,
+}
+
+async fn run() -> Result<End, ()> {
 	let args = Args::parse();
 
 	#[cfg(feature = "ui")]
@@ -69,24 +102,27 @@ async fn main() -> Result<(), ()> {
 
 	// Standalone healthcheck subcommand — run checks and exit.
 	if let Some(Command::Healthcheck) = args.command {
-		let report = tokio::task::spawn_blocking(move || healthcheck::run_healthcheck(Some(&config), &gpu))
-			.await
-			.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
+		let report = tokio::task::spawn_blocking(move || {
+			healthcheck::run_healthcheck(Some(&config), &gpu, healthcheck::PortCheck::Probe)
+		})
+		.await
+		.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
 		healthcheck::print_health_report(&report);
-		std::process::exit(if report.all_fatal_passed { 0 } else { 1 });
+		return Ok(End::Exit(if report.all_fatal_passed { 0 } else { 1 }));
 	}
 
 	tracing::debug!("Using configuration:\n{:#?}", config);
 
-	tracing::debug!("Waiting for D-Bus session bus...");
-	wait_for_dbus().await?;
-	tracing::debug!("D-Bus session bus available.");
-
 	// Run health checks unless the user explicitly disabled them.
 	// If health checks are disabled, we still probe the GPU for supported codecs and HDR support.
 	let mut health_report = None;
-	let (supported_codecs, hdr_supported, dma_buf_supported) = if args.no_health_check {
+	let (supported_codecs, hdr_supported, pyrowave_supported, dma_buf_supported) = if args.no_health_check {
 		tracing::info!("Health checks disabled (--no-health-check); probing GPU capabilities only.");
+		// Every application runs in a sandbox, so this check stays.
+		tokio::task::spawn_blocking(moonshine::sandbox::check)
+			.await
+			.map_err(|e| tracing::error!("Failed to run the sandbox check: {e}"))?
+			.map_err(|e| tracing::error!("{e}"))?;
 		let capabilities = tokio::task::spawn_blocking({
 			let cfg = config.clone();
 			let gpu = gpu.clone();
@@ -98,6 +134,7 @@ async fn main() -> Result<(), ()> {
 		(
 			capabilities.supported_codecs,
 			capabilities.hdr_supported,
+			capabilities.pyrowave_supported,
 			capabilities.dma_buf_supported,
 		)
 	} else {
@@ -105,7 +142,7 @@ async fn main() -> Result<(), ()> {
 		let report = tokio::task::spawn_blocking({
 			let cfg = config.clone();
 			let gpu = gpu.clone();
-			move || healthcheck::run_healthcheck(Some(&cfg), &gpu)
+			move || healthcheck::run_healthcheck(Some(&cfg), &gpu, healthcheck::PortCheck::Probe)
 		})
 		.await
 		.map_err(|e| tracing::error!("Failed to run health check task: {e}"))?;
@@ -115,7 +152,12 @@ async fn main() -> Result<(), ()> {
 			return Err(());
 		}
 
-		let capabilities = (report.supported_codecs, report.hdr_supported, report.dma_buf_supported);
+		let capabilities = (
+			report.supported_codecs,
+			report.hdr_supported,
+			report.pyrowave_supported,
+			report.dma_buf_supported,
+		);
 		health_report = Some(report);
 		capabilities
 	};
@@ -152,7 +194,8 @@ async fn main() -> Result<(), ()> {
 	#[cfg_attr(not(feature = "ui"), allow(unused_mut))]
 	let mut moonshine = Moonshine::new(
 		config.clone(),
-		supported_codecs,
+		// Nightjar clients find PyroWave in the serverinfo codecs.
+		supported_codecs | moonshine::healthcheck::pyrowave_codecs(pyrowave_supported, hdr_supported),
 		hdr_supported,
 		gpu.clone(),
 		shutdown.clone(),
@@ -173,6 +216,7 @@ async fn main() -> Result<(), ()> {
 			health: health_report,
 			supported_codecs,
 			hdr_supported,
+			pyrowave_supported,
 			logs,
 			restart_requested: restart_requested.clone(),
 			shutdown: shutdown.clone(),
@@ -184,7 +228,7 @@ async fn main() -> Result<(), ()> {
 		});
 	}
 	#[cfg(not(feature = "ui"))]
-	let _ = (health_report, config);
+	let _ = (health_report, config, pyrowave_supported);
 
 	tracing::info!("Moonshine is ready and waiting for connections.");
 
@@ -194,17 +238,12 @@ async fn main() -> Result<(), ()> {
 	let exit_code = shutdown.wait_shutdown_complete().await;
 	tracing::debug!("Successfully waited for shutdown to complete.");
 
-	// The sessions have stopped. Release the Vulkan objects here, before `exit`
-	// (which runs no destructors), so they are destroyed while no session thread
-	// uses them; this is normally the last reference.
-	drop(gpu);
-
 	#[cfg(feature = "ui")]
 	if restart_requested.load(std::sync::atomic::Ordering::SeqCst) {
-		restart();
+		return Ok(End::Restart);
 	}
 
-	std::process::exit(exit_code as i32);
+	Ok(End::Exit(exit_code as i32))
 }
 
 /// Replace this process with a new Moonshine that has the same arguments.
@@ -235,37 +274,6 @@ fn init_tracing(#[cfg(feature = "ui")] logs: &moonshine_ui::LogBuffer) {
 	registry.init();
 }
 
-async fn wait_for_dbus() -> Result<(), ()> {
-	let mut terminate =
-		signal(SignalKind::terminate()).map_err(|e| tracing::error!("Failed to bind to SIGTERM signal: {e}"))?;
-	let mut interrupt =
-		signal(SignalKind::interrupt()).map_err(|e| tracing::error!("Failed to bind to SIGINT signal: {e}"))?;
-
-	loop {
-		tokio::select! {
-			_ = terminate.recv() => {
-				tracing::info!("Received SIGTERM while waiting for D-Bus, exiting.");
-				return Err(());
-			},
-			_ = interrupt.recv() => {
-				tracing::info!("Received SIGINT while waiting for D-Bus, exiting.");
-				return Err(());
-			},
-			res = zbus::Connection::session() => {
-				match res {
-					Ok(_conn) => {
-						return Ok(())
-					},
-					Err(e) => {
-						tracing::warn!("Failed to connect to D-Bus session bus: {e}. Retrying in 20 seconds...");
-						tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-					},
-				}
-			}
-		}
-	}
-}
-
 pub struct Moonshine {
 	_rtsp_server: RtspServer,
 	_session_manager: SessionManager,
@@ -288,18 +296,16 @@ impl Moonshine {
 	) -> Result<Self, ()> {
 		let (cert, pkey) = moonshine::tls::load_or_create_certificate(&config)?;
 
+		let rtsp_gpu = gpu.clone();
 		let session_manager = SessionManager::new(
-			config.compositor.clone(),
-			config.stream.video.clone(),
-			config.stream.audio.clone(),
-			config.stream.control.clone(),
+			SessionSettings::from(&config),
 			config.address.clone(),
-			config.stream.timeout,
-			config.inhibit_sleep,
 			"moonshine",
 			gpu,
 			shutdown.clone(),
 		)?;
+		session_manager.set_dvr(moonshine::dvr::Dvr::new(config.dvr.clone()));
+		session_manager.set_usb(moonshine::usb::UsbHost::new(config.usb.clone()));
 		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
 		if let Some(path) = &config.stats.socket {
 			moonshine::stats_socket::spawn(path.clone(), &session_manager, shutdown.clone())?;
@@ -321,6 +327,9 @@ impl Moonshine {
 			cert,
 			client_manager.clone(),
 			session_manager.clone(),
+			config.allow_sleep,
+			config.allow_restart_shutdown,
+			config.files.clone(),
 			shutdown.clone(),
 		)?;
 
@@ -332,6 +341,8 @@ impl Moonshine {
 				config.stream.audio.clone(),
 				config.stream.control.clone(),
 				session_manager.clone(),
+				supported_codecs,
+				rtsp_gpu,
 				shutdown.clone(),
 			),
 			_session_manager: session_manager,

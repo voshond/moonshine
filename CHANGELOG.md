@@ -7,6 +7,160 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.23.0] - 24-12-2026
+
+### Added
+
+Support for [Nightjar](https://github.com/RamazanKara/nightjar), now the recommended client (#327):
+
+- Stream PyroWave to Nightjar, for the least delay on a fast network.
+- Add HLG, HDR10+ and Dolby Vision. HDR10+ and Dolby Vision need `dynamic_hdr = true` in `[stream.video]`.
+- Show sharp coloured text on devices without a 4:4:4 decoder, by packing 4:4:4 into a normal stream.
+- Change the bitrate, resolution and frame rate during a stream, and adapt the bitrate to the network.
+- Add 7.1.4 and lossless audio, 7.1 surround on stereo headphones, and a night mode.
+- Let the client draw the cursor itself, so the pointer does not wait for the video.
+- Continue a running game on another device, or let up to four guests join it with their own size, bitrate and controllers. Set `guest_join` in `[stream.control]` to choose how guests get in.
+- Save clips and recordings of the stream: set `enabled = true` in `[dvr]`.
+- Share the clipboard, send files (`transfer = true` in `[files]`) and open shared folders (`[[files.shared_folder]]`).
+- Pause the game with `quick_suspend = true` in `[stream.control]`, put the PC to sleep, restart it or shut it down, and run your own commands on it.
+- Forward the client's USB devices to the PC: set `enabled = true` in `[usb]`. This needs the `vhci-hcd` kernel module.
+- Pair with a one-time PIN or a QR code from the control panel.
+- Give each device its own Steam account, stream settings and limits per application. See [TIPS.md](TIPS.md).
+
+For all clients:
+
+- Set what each paired device may do, on the Clients page of the control panel.
+- Receive the microphone of clients that send it.
+- Add virtual DualShock 4 and Steam Controller (2026) gamepads, motion sensors on Switch Pro Controllers, and trigger rumble on Xbox pads.
+- Support clients with two touchpads and a gyroscope, such as a [Steam Deck](TIPS.md#use-the-gyro-of-a-steam-deck). `motion_profile` selects the virtual gamepad for a pad of unknown type with a gyroscope. (#300)
+- Spread the packets of each frame when a client loses several frames in a short time, for slow network adapters. (#284)
+- Encode SDR in Rec.601 for clients that ask for it, such as Moonlight on Apple TV. (#346, @freender)
+- Add `hide` to `[sandbox]`: files and folders that the applications must not see. (#318, @skewballfox)
+- Add `stop_timeout_secs` to `[sandbox]`: how long applications get to exit when a stream stops. (#317, @skewballfox)
+
+### Changed
+
+- Run a PipeWire and WirePlumber (0.4 or later) of its own for each session, instead of Moonshine's PulseAudio server. The packages install them.
+- Start a stream about two seconds sooner. If the application exits right away, the stream ends with an error.
+- Start the systemd service with `multi-user.target`. Existing installations keep the old target; to change it, run `sudo systemctl reenable moonshine@$USER`. (#304)
+- Use the packaged `moonshine@<user>.service` in the NixOS flake module. [Update any overrides or scripts](nix/README.md#running-as-a-service) that refer to `moonshine.service`. (#343, @repparw)
+- Show a Steam pad as a Steam Controller, and a pad of unknown type with a gyroscope as a DualSense. Set `motion_profile = "off"` to keep the Xbox pad for the second.
+- Use less memory copying to send video. (#335, @repparw)
+
+### Fixed
+
+- Fix black frames about every two seconds in some applications, on AMD cards with Mesa 26.3 or later. (#314)
+- Fix the EA app closing when it shows a notification, on NVIDIA cards.
+- Start the application when the client's gamepads are ready, for games that only look for them at their start. (#311)
+- Keep the desktop from using the stream's gamepads, such as a DualSense's touchpad as a mouse, with the updated `72-moonshine-isolation.rules`.
+- Let Wine and Proton open a gamepad that connects while a game runs. (#329, @porkloin)
+- Keep the gamepads working in containers without udev events, and apart between several Moonshine instances. (#319, @skewballfox)
+- Pass gamepads into Steam's runtime, and let Steam Input make its controllers, on kernels such as Unraid's. (#325, #340, @Gunnm92)
+- Start the sandbox when it may not look up some entries in `/dev`. (#320, @skewballfox)
+- Send a DualSense's haptics and speaker sound in blocks that fit Moonlight's packets. (#342, @Gunnm92)
+- Send the DualSense's accelerometer in the right units, and follow light touches on its touchpad.
+- Show windows with their own shadow, such as Lutris, in the right place and complete.
+- Scroll at a normal speed in a nested desktop, such as KDE Plasma. (#307)
+- Share the clipboard between X11 and Wayland applications.
+- Show games under Wine's Wayland driver with correct colours and HDR. (@Gunnm92)
+- Free the video memory of a fullscreen game's old buffers. (@dylandhall)
+- Start applications that send a notification, such as Heroic, without a long wait when KDE Plasma is installed. (#305)
+- Show AV1 above 720p in the browser on Chrome. (#349, @hypertxtc)
+- Fix H.264 streams on NVIDIA that broke after many lost frames.
+- Use the surround layout that the client asks for. (#322, @repparw)
+- Keep a running stream when another client fails to take it over. (#312, @brongan)
+- Refuse control messages that are malformed or not encrypted, without ending the session.
+- Wait five seconds before systemd restarts Moonshine, for a GPU driver that is slow at boot. (#341, @repparw)
+- Use the session bus of `DBUS_SESSION_BUS_ADDRESS` in the sandbox. (#338, @Gunnm92)
+- Do not check the sleep inhibitor when `inhibit_sleep` is off. (#339, @Gunnm92)
+- Stop and restart while a browser has the control panel open. (#337, @Gunnm92)
+- Fix a crash that sometimes occurred when Moonshine stops, and exit with code 0 on a normal stop.
+- Open all ports with the Nix module's `openFirewall`. (#303, @SuperSandro2000)
+
+### Removed
+
+- Remove the dependencies on inputtino, libevdev and libc++: Moonshine creates the virtual gamepads itself.
+
+## [v0.22.0] - 07-12-2026
+
+### Added
+
+- Add a new play page for the browser stream, with a settings drawer.
+- Show Steam's performance overlay in Steam integration sessions.
+
+### Fixed
+
+- Use BBR congestion control for the browser stream.
+- Use `hardware.uinput` in the Nix module, @scottjab (#297)
+- Limit the depth of the Heroic source fingerprint walk.
+- Update ferriscope to v0.5.1.
+
+## [v0.21.0] - 03-12-2026
+
+### Added
+
+- Add an application scanner for the Linux Epic Games Launcher (EGL v2), which lists the games it has installed and launches them through its deep links, @antomanc (#292)
+- Stream PyroWave to the browser: a wavelet codec for low delay at a high bitrate, decoded with WebGPU. Select it in the advanced options of the browser stream, with 4:4:4 if wanted. It works in SDR and HDR; Moonlight cannot use it.
+- Give each sandbox its own systemd user manager and session bus, so applications that run `systemctl --user`, such as `start-cosmic`, work in the stream and no longer change the desktop's session. This needs `Delegate=yes` and `DelegateSubgroup=main` in Moonshine's service, which the packages now set.
+- Draw layer-shell surfaces, such as desktop notifications and the quick menu and in-game overlay of launchers like Heronite, over the game without taking its focus, by updating ferriscope to v0.4.0.
+- Ask before the stream page of the control panel stops a stream.
+
+### Fixed
+
+- Show HDR in `moonshine-gamescope` and other nested compositors, and fix black HDR frames on NVIDIA in games made for DXGI, such as Indiana Jones and the Great Circle, by updating ferriscope to v0.3.0.
+- Bring a game that a Wayland launcher such as Heronite starts to the front, instead of keeping it behind the launcher, by updating ferriscope to v0.4.0. (#291)
+- Fix blue and green colours in SDR 4:4:4 streams, by updating pixelforge to v0.15.0.
+- Let gamescope start in the sandbox, which now has its own `/tmp/.X11-unix`.
+- Let applications that use gilrs find the stream's gamepads in the sandbox.
+- Send the audio of SDL applications to the stream: they now use PulseAudio instead of PipeWire.
+- Start the audio of applications that write whole blocks, such as games on SDL 2.0.14.
+- Answer PulseAudio's `SendObjectMessage` with "no such entity", as PulseAudio does.
+
+## [v0.20.0] - 29-11-2026
+
+### Added
+
+- Stream in the browser from the control panel, in Chrome, Edge and Firefox. It uses UDP port 47990. (#281)
+- Add an on-screen controller to the browser stream.
+- Give applications the browser's microphone. The browser asks for access only when an application records.
+- Run every application in a bubblewrap sandbox that sees only its own stream's gamepads. Moonshine now needs bubblewrap and unprivileged user namespaces. (#288)
+- Keep the stream's gamepads away from the desktop's user with `72-moonshine-isolation.rules`. (#288)
+- Add `profile`, to give an application its own home folder. (#288)
+- Add a guide to the control panel for new users. (#283)
+
+### Changed
+
+- Use `-steamos3` in the Steam examples, so Steam runs its SteamOS helpers on the host. (#287, @maugsburger)
+
+### Fixed
+
+- Let "Switch to Desktop" in Steam's power menu end the session. (#287, @maugsburger)
+- Start without waiting for the D-Bus session bus.
+- Do not probe the ports in `moonshine healthcheck` while the server runs.
+
+## [v0.19.2] - 26-11-2026
+
+### Changed
+
+- `/submit-pin` no longer needs a `uniqueid`: without one, the PIN goes to the pairing request that waits for it, so pairing from the command line is `curl -X POST http://localhost:47989/submit-pin -d pin=<PIN>`. It answers 404 if no request waits and 409 if several do, @porkloin (#280)
+
+### Fixed
+
+- Fix HEVC streams that freeze on the first frames on iOS (Moonlight and VoidLink) when the client lets the host choose the reference frames. The encoder now holds only the references that the stream's level allows (5 at 4K), and 4K at 120 fps gets level 5.2 instead of 5.1. H.264 keeps its DPB within its level too.
+- Keep the stream within the bitrate the client asks for: video is encoded below it, so FEC, audio and packet overhead fit inside it, as Sunshine does, @porkloin (#278)
+- Refuse a PIN for a pairing request that already has one, or that asked more than 5 minutes ago, instead of answering that it was accepted while nothing paired, @porkloin (#280)
+- Finish pairing when the PIN arrives right after the pairing request, instead of waiting forever (#280)
+- Refuse a PIN on `/submit-pin` that is not 4 digits, as the control panel does (#280)
+- Run the Nix service in the `moonshine` group and enable polkit, so it can keep the computer awake.
+
+## [v0.19.1] - 23-11-2026
+
+### Added
+
+- Pick the installation method in `moonshine-install.sh`: the AUR on Arch, the `.deb` on Debian and Ubuntu, the `.rpm` on Fedora, a layered `.rpm` on Fedora Atomic (Bazzite, Silverblue), and `/opt` on SteamOS and other distros. Run it again to upgrade, or with `--uninstall` to remove moonshine.
+- Publish `SHA256SUMS` with each release. The install script checks each download against it.
+- Animate the moonbeam in the control panel's banner while a client streams.
+
 ## [v0.19.0] - 21-11-2026
 
 ### Added

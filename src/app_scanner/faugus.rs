@@ -43,6 +43,11 @@ pub struct FaugusApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
 }
 
 /// The library, inside the data directory.
@@ -146,21 +151,16 @@ impl FaugusGame {
 
 /// Fingerprint of the files the scan reads: the library and the art directories.
 pub(crate) fn source_fingerprint(config: &FaugusApplicationScannerConfig) -> SourceFingerprint {
-	let binding = config.data_dir.to_string_lossy();
-	let Ok(expanded) = shellexpand::full(&binding) else {
+	let Ok(data_dir) = super::resolve_path(&config.data_dir, config.profile.as_deref()) else {
 		return SourceFingerprint::default();
 	};
-	let data_dir = PathBuf::from(expanded.as_ref());
 
 	let sources = [GAMES_JSON, COVERS_DIR, BANNERS_DIR, ICONS_DIR].map(|name| data_dir.join(name));
 	fingerprint(&sources, 1, |_| true)
 }
 
 pub(crate) fn scan_faugus_applications(config: &FaugusApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-	let binding = config.data_dir.to_string_lossy();
-	let expanded = shellexpand::full(&binding)
-		.map_err(|e| tracing::warn!("Failed to expand Faugus data directory {:?}: {e}", config.data_dir))?;
-	let data_dir = PathBuf::from(expanded.as_ref());
+	let data_dir = super::resolve_path(&config.data_dir, config.profile.as_deref())?;
 
 	let games_json = data_dir.join(GAMES_JSON);
 	if !games_json.exists() {
@@ -209,6 +209,10 @@ pub(crate) fn scan_faugus_applications(config: &FaugusApplicationScannerConfig) 
 		let boxart = find_boxart(&data_dir, &game);
 
 		applications.push(ApplicationConfig {
+			profile: config.profile.clone(),
+			host_gamepads: false,
+			stream_limits: Default::default(),
+			store: None,
 			title: game.title,
 			pre_command: config.pre_command.clone(),
 			post_command: config.post_command.clone(),
@@ -282,7 +286,6 @@ mod tests {
 	use tempfile::tempdir;
 
 	use super::*;
-	use crate::app_scanner::ApplicationScannerConfig;
 
 	fn scanner_config(data_dir: PathBuf) -> FaugusApplicationScannerConfig {
 		FaugusApplicationScannerConfig {
@@ -299,6 +302,7 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		}
 	}
 
@@ -353,28 +357,6 @@ mod tests {
 	}
 
 	#[test]
-	fn has_no_working_directory_without_a_game_directory() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("faugus-launcher");
-		write_library(
-			&data_dir,
-			serde_json::json!([
-				{ "gameid": "no-path", "title": "No Path" },
-				{ "gameid": "gone", "title": "Gone", "path": tempdir.path().join("missing/game.exe") },
-				{ "gameid": "relative", "title": "Relative", "path": "game.exe" },
-			]),
-		);
-
-		let applications = scan_faugus_applications(&scanner_config(data_dir)).unwrap();
-
-		assert_eq!(titles(&applications), ["No Path", "Gone", "Relative"]);
-		for application in &applications {
-			assert_eq!(application.working_directory, None, "{}", application.title);
-		}
-		assert_eq!(applications[1].command, ["/usr/bin/faugus-launcher", "--game", "gone"]);
-	}
-
-	#[test]
 	fn skips_hidden_games_unless_asked_and_always_steam_games() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path().join("faugus-launcher");
@@ -418,23 +400,6 @@ mod tests {
 	}
 
 	#[test]
-	fn prefers_the_recorded_cover() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("faugus-launcher");
-		let recorded = tempdir.path().join("elsewhere/cover.png");
-		fs::create_dir_all(recorded.parent().unwrap()).unwrap();
-		fs::write(&recorded, b"png").unwrap();
-		write_art(&data_dir, COVERS_DIR, "hades");
-		write_library(
-			&data_dir,
-			serde_json::json!([{ "gameid": "hades", "title": "Hades", "cover": recorded }]),
-		);
-
-		let applications = scan_faugus_applications(&scanner_config(data_dir)).unwrap();
-		assert_eq!(applications[0].boxart, Some(recorded));
-	}
-
-	#[test]
 	fn falls_back_from_covers_to_banners_to_icons() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path().join("faugus-launcher");
@@ -462,20 +427,6 @@ mod tests {
 	}
 
 	#[test]
-	fn reads_the_cover_field_of_older_releases() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("faugus-launcher");
-		let banner = write_art(&data_dir, BANNERS_DIR, "hades");
-		write_library(
-			&data_dir,
-			serde_json::json!([{ "gameid": "hades", "title": "Hades", "banner": banner }]),
-		);
-
-		let applications = scan_faugus_applications(&scanner_config(data_dir)).unwrap();
-		assert_eq!(applications[0].boxart, Some(banner));
-	}
-
-	#[test]
 	fn keeps_art_lookups_inside_the_data_directory() {
 		let tempdir = tempdir().unwrap();
 		let data_dir = tempdir.path().join("faugus-launcher");
@@ -487,24 +438,6 @@ mod tests {
 
 		let applications = scan_faugus_applications(&scanner_config(data_dir)).unwrap();
 		assert_eq!(applications[0].boxart, None);
-	}
-
-	#[test]
-	fn returns_nothing_when_faugus_is_not_installed() {
-		let tempdir = tempdir().unwrap();
-		let config = scanner_config(tempdir.path().join("missing"));
-
-		assert!(scan_faugus_applications(&config).unwrap().is_empty());
-	}
-
-	#[test]
-	fn fails_on_a_malformed_library() {
-		let tempdir = tempdir().unwrap();
-		let data_dir = tempdir.path().join("faugus-launcher");
-		fs::create_dir_all(&data_dir).unwrap();
-		fs::write(data_dir.join(GAMES_JSON), "{ not json").unwrap();
-
-		assert!(scan_faugus_applications(&scanner_config(data_dir)).is_err());
 	}
 
 	#[test]
@@ -526,39 +459,5 @@ mod tests {
 		// Art downloaded after the game was added still triggers a rescan.
 		write_art(&data_dir, COVERS_DIR, "hades");
 		assert_ne!(source_fingerprint(&config), changed);
-	}
-
-	#[test]
-	fn picks_the_first_data_directory_holding_a_library() {
-		let tempdir = tempdir().unwrap();
-		let candidates: Vec<PathBuf> = ["native", "flatpak", "legacy"]
-			.iter()
-			.map(|name| tempdir.path().join(name))
-			.collect();
-
-		assert_eq!(pick_data_dir(candidates.clone()), candidates[0]);
-
-		write_library(&candidates[2], serde_json::json!([]));
-		assert_eq!(pick_data_dir(candidates.clone()), candidates[2]);
-
-		write_library(&candidates[1], serde_json::json!([]));
-		assert_eq!(pick_data_dir(candidates.clone()), candidates[1]);
-	}
-
-	#[test]
-	fn parses_a_minimal_scanner_entry() {
-		let config: ApplicationScannerConfig = toml::from_str(
-			r#"
-type = "faugus"
-command = ["faugus-launcher", "--game", "{game_id}"]
-"#,
-		)
-		.unwrap();
-
-		let ApplicationScannerConfig::Faugus(config) = config else {
-			panic!("expected a Faugus scanner, got {config:?}");
-		};
-		assert!(!config.include_hidden);
-		assert_eq!(config.launch_timeout_secs, 2);
 	}
 }

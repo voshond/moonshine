@@ -4,12 +4,12 @@
   rustPlatform,
   addDriverRunpath,
   aws-lc,
+  bash,
   cmake,
   ferriscopeSrc,
   pkg-config,
   libdrm,
-  libevdev,
-  libpulseaudio,
+  pipewire,
   libxkbcommon,
   libgbm,
   libopus,
@@ -26,7 +26,7 @@ let
   # Only what the build actually consumes, so touching flake.nix, the README,
   # or CI config doesn't rebuild the world. assets/ is required: the webserver
   # embeds assets/pin.html via include_bytes!, and the control panel (ui/)
-  # embeds assets/banner-readme.png.
+  # embeds assets/banner-ui.png.
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [
@@ -38,26 +38,6 @@ let
       ../assets
       ../dist
     ];
-  };
-
-  # inputtino-sys's build.rs compiles the C++ libinputtino with cmake from
-  # `../../../` — the root of the inputtino git repo, of which the vendored
-  # crate is only the bindings/rust/inputtino-sys subdirectory. Plain cargo
-  # keeps full git checkouts so that works everywhere else, but nix vendoring
-  # extracts just the crate, so the path escapes the vendor tree and cmake
-  # finds no CMakeLists.txt. Graft the full repo into the vendored crate (see
-  # postPatch) and aim build.rs at it. The rev is parsed out of Cargo.lock so
-  # dependency bumps upstream are picked up without touching the nix code.
-  inputtinoLockEntry =
-    lib.findFirst (p: p.name == "inputtino-sys")
-      (throw "inputtino-sys not found in Cargo.lock; drop the graft in nix/package.nix")
-      (lib.importTOML ../Cargo.lock).package;
-  # e.g. "git+https://github.com/games-on-whales/inputtino#<rev>"
-  inputtinoMatch = builtins.match "git\\+([^?#]+)(\\?[^#]*)?#(.+)" inputtinoLockEntry.source;
-  inputtinoRepo = builtins.fetchGit {
-    url = builtins.elemAt inputtinoMatch 0;
-    rev = builtins.elemAt inputtinoMatch 2;
-    allRefs = true;
   };
 
   # ferriscope's Vulkan WSI layer routes a game's swapchain frames straight
@@ -139,28 +119,14 @@ rustPlatform.buildRustPackage {
     allowBuiltinFetchGit = true;
   };
 
-  # The inputtino graft described above. The cargo setup hook has already
-  # copied the vendor dir into the build tree as $cargoDepsCopy (writable,
-  # symlinks dereferenced); this attr runs before the hook that unsets it.
-  # The crate's .cargo-checksum.json lists no files, so cargo accepts the
-  # edits. While in there, also drop the unconditional `-lc++` (LLVM libc++)
-  # link — redundant next to `-lstdc++` and absent from a gcc stdenv.
-  postPatch = ''
-    sysdir=$(echo "$cargoDepsCopy"/inputtino-sys-*)
-    cp -r ${inputtinoRepo} "$sysdir/inputtino-repo"
-    substituteInPlace "$sysdir/build.rs" \
-      --replace-fail '"../../../"' '"inputtino-repo"' \
-      --replace-fail 'println!("cargo:rustc-link-lib=c++");' ""
-  '';
-
   # A bare `cargo build` only builds the root package.
   cargoBuildFlags = [ "--workspace" ];
 
   nativeBuildInputs = [
     addDriverRunpath # see postFixup
-    cmake # inputtino-sys builds its C++ via cmake
+    cmake # opus and aws-lc build their C code via cmake
     pkg-config
-    rustPlatform.bindgenHook # inputtino-sys generates its bindings at build time
+    rustPlatform.bindgenHook # pipewire-sys generates its bindings with bindgen
   ];
   # cmake above is only for vendored crates' build scripts; the workspace
   # itself is plain cargo, so don't let cmake's setup hook take over
@@ -170,8 +136,7 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     aws-lc
     libdrm
-    libevdev
-    libpulseaudio
+    pipewire # the session's audio server: Moonshine is a libpipewire client
     libxkbcommon
     libgbm # smithay's GPU buffer allocation (split out of mesa in nixpkgs)
     libopus
@@ -200,10 +165,24 @@ rustPlatform.buildRustPackage {
     # Input-group access + active-seat ACLs for /dev/uinput and /dev/uhid,
     # picked up by services.udev.packages.
     install -Dm644 dist/60-moonshine.rules $out/lib/udev/rules.d/60-moonshine.rules
+    # Gives the sandbox's pads to the moonshine group, not the seat's user.
+    install -Dm644 dist/72-moonshine-isolation.rules $out/lib/udev/rules.d/72-moonshine-isolation.rules
 
     # Runs a game in gamescope at the client's resolution (see TIPS.md).
     # gamescope itself comes from the user's PATH.
     install -Dm755 dist/moonshine-gamescope $out/bin/moonshine-gamescope
+
+    install -Dm755 dist/start-moonshine.sh "$out/bin/start-moonshine.sh"
+    substituteInPlace "$out/bin/start-moonshine.sh" \
+      --replace-fail '#!/bin/bash' '#!${lib.getExe bash}' \
+      --replace-fail /usr/bin/moonshine "$out/bin/moonshine"
+
+    # NixOS users need not have a group named after them. Let systemd use
+    # the user's primary group.
+    install -Dm644 dist/moonshine@.service "$out/lib/systemd/system/moonshine@.service"
+    substituteInPlace "$out/lib/systemd/system/moonshine@.service" \
+      --replace-fail /usr/bin/start-moonshine.sh "$out/bin/start-moonshine.sh" \
+      --replace-fail 'Group=%i' ""
 
     # Polkit rule that lets the 'moonshine' group hold a block-type sleep
     # inhibitor (used by the suspend-inhibit tip in TIPS.md). The group itself

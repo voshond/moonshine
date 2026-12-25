@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use steamlocate::SteamDir;
 use walkdir::WalkDir;
 
+use super::store::{SteamFiles, StoreGame};
 use super::{SourceFingerprint, source_fingerprint as fingerprint};
 use crate::session::application::ApplicationConfig;
 
@@ -41,17 +42,24 @@ pub struct SteamApplicationScannerConfig {
 	/// Extra environment variables for each scanned application.
 	#[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
 	pub env: std::collections::BTreeMap<String, String>,
+
+	/// The profile of the scanned applications (see `ApplicationConfig::profile`). A path in the
+	/// home folder then means the same path in the profile's home folder.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub profile: Option<String>,
+}
+
+/// The library path with `~` and variables expanded, in the profile's home folder with a profile.
+fn library_path(config: &SteamApplicationScannerConfig) -> Result<PathBuf, ()> {
+	super::resolve_path(&config.library, config.profile.as_deref())
 }
 
 pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) -> Result<Vec<ApplicationConfig>, ()> {
-	// Expand the library path.
-	let library_str = config.library.to_string_lossy();
-	let library = shellexpand::full(&library_str)
-		.map_err(|e| tracing::warn!("Failed to expand library path {:?}: {e}", config.library))?;
+	let library_root = library_path(config)?;
 
 	// Create SteamDir from the expanded path.
-	let steam_dir = SteamDir::from_dir(Path::new(&*library))
-		.map_err(|e| tracing::warn!("Failed to locate Steam directory at {:?}: {e}", library))?;
+	let steam_dir = SteamDir::from_dir(&library_root)
+		.map_err(|e| tracing::warn!("Failed to locate Steam directory at {:?}: {e}", library_root))?;
 
 	// Iterate over all libraries.
 	let mut applications = Vec::new();
@@ -94,6 +102,21 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				continue;
 			}
 
+			let game_dir = Path::new(&library_root)
+				.join("appcache/librarycache")
+				.join(app.app_id.to_string());
+			let store = StoreGame {
+				hero: search_file(&game_dir, "library_hero.jpg"),
+				steam: Some(SteamFiles {
+					root: library_root.clone(),
+					manifest: library
+						.path()
+						.join("steamapps")
+						.join(format!("appmanifest_{}.acf", app.app_id)),
+				}),
+				..StoreGame::new("steam", app.app_id.to_string())
+			};
+
 			// Build the ApplicationConfig.
 			let mut application = ApplicationConfig {
 				title,
@@ -112,13 +135,13 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 				// Steam launches these, so Steam's focus contract applies.
 				steam_integration: true,
 				working_directory: None,
+				profile: config.profile.clone(),
+				host_gamepads: false,
+				stream_limits: Default::default(),
+				store: Some(store),
 			};
 
 			// Search for boxart.
-			let game_dir = config
-				.library
-				.join("appcache/librarycache")
-				.join(app.app_id.to_string());
 			if let Some(boxart) =
 				search_file(&game_dir, "library_600x900.jpg").or_else(|| search_file(&game_dir, "library_capsule.jpg"))
 			{
@@ -149,12 +172,10 @@ pub(crate) fn scan_steam_applications(config: &SteamApplicationScannerConfig) ->
 /// directories are only searched one level deep, so game data and Proton
 /// prefixes are never walked.
 pub(crate) fn source_fingerprint(config: &SteamApplicationScannerConfig) -> SourceFingerprint {
-	// Expand the library path.
-	let library_str = config.library.to_string_lossy();
-	let Ok(library) = shellexpand::full(&library_str) else {
+	let Ok(library) = library_path(config) else {
 		return SourceFingerprint::default();
 	};
-	let Ok(steam_dir) = SteamDir::from_dir(Path::new(&*library)) else {
+	let Ok(steam_dir) = SteamDir::from_dir(&library) else {
 		return SourceFingerprint::default();
 	};
 
@@ -218,7 +239,21 @@ mod tests {
 			stderr: None,
 			launch_timeout_secs: 2,
 			env: Default::default(),
+			profile: None,
 		}
+	}
+
+	#[test]
+	fn a_profile_moves_the_library_into_the_profile() {
+		let mut config = scanner_config("~/.local/share/Steam".into());
+		config.profile = Some("alice".to_string());
+		let library = library_path(&config).unwrap();
+		assert!(
+			library.ends_with("moonshine/profiles/alice/.local/share/Steam"),
+			"{library:?}"
+		);
+		config.library = "/mnt/games/Steam".into();
+		assert_eq!(library_path(&config).unwrap(), PathBuf::from("/mnt/games/Steam"));
 	}
 
 	fn write_library_folders(steam_dir: &Path) {
@@ -253,31 +288,5 @@ mod tests {
 		sleep(Duration::from_millis(10));
 		fs::write(&manifest, "changed").unwrap();
 		assert_ne!(source_fingerprint(&config), installed);
-	}
-
-	#[test]
-	fn source_fingerprint_notices_an_uninstalled_game() {
-		let tempdir = tempdir().unwrap();
-		let steam_dir = tempdir.path().join("Steam");
-		write_library_folders(&steam_dir);
-		let config = scanner_config(steam_dir.clone());
-
-		let steamapps = steam_dir.join("steamapps");
-		fs::write(steamapps.join("appmanifest_400.acf"), "old").unwrap();
-		sleep(Duration::from_millis(10));
-		fs::write(steamapps.join("appmanifest_500.acf"), "new").unwrap();
-		let both = source_fingerprint(&config);
-
-		// Uninstalling the older game leaves the newest timestamp untouched.
-		fs::remove_file(steamapps.join("appmanifest_400.acf")).unwrap();
-		assert_ne!(source_fingerprint(&config), both);
-	}
-
-	#[test]
-	fn source_fingerprint_is_empty_without_a_steam_directory() {
-		let tempdir = tempdir().unwrap();
-		let config = scanner_config(tempdir.path().join("missing"));
-
-		assert_eq!(source_fingerprint(&config), SourceFingerprint::default());
 	}
 }

@@ -46,14 +46,9 @@ jobs:
     - name: Build the WSI layer
       run: DESTDIR=./target/wsi-stage ./dist/install-wsi.sh
 
-    - name: Strip and fixup
+    - name: Strip
       run: |
         strip ./target/release/moonshine ./target/wsi-stage/usr/lib/ferriscope/libferriscope_wsi.so
-        # Remove libunwind — pulled in transitively via libc++ on Ubuntu but
-        # never called at runtime (no C++ exceptions in the code path).
-        # Can be removed if inputtino-sys is changed to link -lc++ statically
-        # or dropped entirely.
-        patchelf --remove-needed libunwind.so.1 ./target/release/moonshine
 
     - name: Bake version into install script
       run: |
@@ -66,9 +61,10 @@ jobs:
         mkdir -p "$STAGE/bin" "$STAGE/share/moonshine"
         cp ./target/release/moonshine "$STAGE/bin/"
         cp -r ./target/wsi-stage/usr/lib ./target/wsi-stage/usr/share "$STAGE/"
-        cp ./dist/start-moonshine.sh ./dist/60-moonshine.rules ./dist/50-moonshine-inhibit-sleep.rules \
+        cp ./dist/start-moonshine.sh ./dist/60-moonshine.rules ./dist/72-moonshine-isolation.rules \
+           ./dist/50-moonshine-inhibit-sleep.rules ./dist/51-moonshine-power.rules \
            ./dist/moonshine-modules.conf ./dist/moonshine-sysusers.conf \
-           ./dist/moonshine@.service \
+           ./dist/moonshine@.service ./dist/moonshine.apparmor \
            ./dist/moonshine-atomic-update.conf "$STAGE/share/moonshine/"
         cp ./dist/moonshine-install.sh ./dist/moonshine-gamescope "$STAGE/bin/"
         cp README.md LICENSE "$STAGE/"
@@ -89,6 +85,13 @@ jobs:
           nfpm package --config nfpm.yaml --packager "$fmt" --target .
         done
 
+    # The install script checks each download against this file.
+    - name: Compute checksums
+      run: |
+        cp ./dist/moonshine-install.sh .
+        sha256sum moonshine-*.tar.zst moonshine_*.deb moonshine-*.rpm moonshine-install.sh > SHA256SUMS
+        cat SHA256SUMS
+
     - name: Release
       uses: softprops/action-gh-release@v2
       if: steps.tag.outputs.tag != ''
@@ -98,4 +101,5 @@ jobs:
           ./moonshine-${{ steps.tag.outputs.tag }}-linux-amd64.tar.zst
           ./moonshine_*.deb
           ./moonshine-*.rpm
-          ./dist/moonshine-install.sh
+          ./moonshine-install.sh
+          ./SHA256SUMS

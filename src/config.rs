@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 pub use crate::app_scanner::ApplicationScannerConfig;
 pub use crate::app_scanner::lutris::LutrisApplicationScannerConfig;
 pub use crate::app_scanner::steam::SteamApplicationScannerConfig;
+pub use crate::sandbox::SandboxConfig;
 pub use crate::session::application::ApplicationConfig;
 use crate::session::compositor::CompositorConfig;
 use crate::session::stream::StreamConfig;
@@ -49,6 +50,35 @@ pub struct Config {
 	#[serde(default = "default_inhibit_sleep")]
 	pub inhibit_sleep: bool,
 
+	/// Let paired devices with the launch permission put the computer to sleep while no stream
+	/// runs (Nightjar's "Sleep PC").
+	///
+	/// Moonshine asks logind to suspend. This requires the polkit rule shipped with Moonshine
+	/// (`51-moonshine-power.rules`, installed by the packages) and the `moonshine` group. Set to
+	/// `false` to disable.
+	#[serde(default = "default_allow_sleep")]
+	pub allow_sleep: bool,
+
+	/// Let paired devices with the launch permission restart and shut down the computer while no
+	/// stream runs (Nightjar's "Restart" and "Shut down").
+	///
+	/// Moonshine asks logind to reboot or power off, through the same polkit rule as sleep. Set
+	/// to `false` to disable. Wake-on-LAN often cannot start a computer that is fully off.
+	#[serde(default = "default_allow_sleep")]
+	pub allow_restart_shutdown: bool,
+
+	/// File transfer with paired devices.
+	#[serde(default, skip_serializing_if = "is_default_files")]
+	pub files: crate::webserver::files::FilesConfig,
+
+	/// Stream DVR: instant replay and recordings of the game's stream.
+	#[serde(default, skip_serializing_if = "is_default_dvr")]
+	pub dvr: crate::dvr::DvrConfig,
+
+	/// USB forwarding: the client's USB devices on this computer.
+	#[serde(default, skip_serializing_if = "is_default_usb")]
+	pub usb: crate::usb::UsbConfig,
+
 	/// Statistics for monitoring and benchmark tools.
 	#[serde(default, skip_serializing_if = "StatsConfig::is_default")]
 	pub stats: StatsConfig,
@@ -60,6 +90,10 @@ pub struct Config {
 	/// The web control panel.
 	#[serde(default)]
 	pub ui: UiConfig,
+
+	/// The application sandbox: only the session's own gamepads, and profiles.
+	#[serde(default)]
+	pub sandbox: SandboxConfig,
 }
 
 /// The `[ui]` table: the web control panel.
@@ -83,6 +117,30 @@ pub struct UiConfig {
 	/// The IP addresses, `localhost` and this computer's own name always work. Other names are
 	/// refused, so that a website cannot reach the control panel by DNS rebinding.
 	pub allowed_hosts: Vec<String>,
+
+	/// The certificate (PEM) for HTTPS. Without it, the control panel makes a self-signed
+	/// certificate (`ui-cert.pem`, next to the certificate in the `[webserver]` table), so the
+	/// browser shows a warning one time. Streaming in the browser needs HTTPS when the control
+	/// panel is opened from another computer.
+	pub certificate: Option<PathBuf>,
+
+	/// The private key (PEM) for `certificate`.
+	pub private_key: Option<PathBuf>,
+
+	/// Whether the control panel can stream sessions to the browser (WebTransport, UDP on `port`).
+	/// Off: no "Stream in browser" buttons, and nothing listens on the UDP port.
+	///
+	/// Deliberately read-only on the control panel's Settings page: whoever can open the page
+	/// could otherwise turn it on. Only an edit of config.toml changes it.
+	pub streaming: bool,
+
+	/// The address or name that browsers connect to for the stream (UDP, on `port`).
+	///
+	/// A reverse proxy forwards only the page, not the stream, so the browser must reach this
+	/// computer directly. Without this setting, a page that comes through a reverse proxy streams
+	/// from the address that the proxy connected to, and any other page streams from the address
+	/// in its own URL.
+	pub stream_host: Option<String>,
 }
 
 impl Default for UiConfig {
@@ -92,11 +150,31 @@ impl Default for UiConfig {
 			port: 47990,
 			allowed_networks: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
 			allowed_hosts: Vec::new(),
+			certificate: None,
+			private_key: None,
+			streaming: true,
+			stream_host: None,
 		}
 	}
 }
 
 fn default_inhibit_sleep() -> bool {
+	true
+}
+
+fn is_default_dvr(dvr: &crate::dvr::DvrConfig) -> bool {
+	*dvr == crate::dvr::DvrConfig::default()
+}
+
+fn is_default_usb(usb: &crate::usb::UsbConfig) -> bool {
+	*usb == crate::usb::UsbConfig::default()
+}
+
+fn is_default_files(files: &crate::webserver::files::FilesConfig) -> bool {
+	*files == crate::webserver::files::FilesConfig::default()
+}
+
+fn default_allow_sleep() -> bool {
 	true
 }
 
@@ -133,6 +211,13 @@ impl Config {
 			config
 		};
 
+		if config.sandbox.deprecated_enabled.is_some() {
+			tracing::warn!(
+				"`[sandbox] enabled` has no effect: applications always run in a sandbox. Remove it from {}.",
+				path.display()
+			);
+		}
+
 		config.resolve_paths()?;
 		Ok(config)
 	}
@@ -147,6 +232,16 @@ impl Config {
 		let private_key_path = shellexpand::full(&private_key_path)
 			.map_err(|e| tracing::warn!("Failed to expand private key path: {e}"))?;
 		self.webserver.private_key = private_key_path.to_string().into();
+
+		for path in [&mut self.ui.certificate, &mut self.ui.private_key]
+			.into_iter()
+			.flatten()
+		{
+			let expanded = shellexpand::full(&path.to_string_lossy())
+				.map_err(|e| tracing::warn!("Failed to expand control panel certificate path: {e}"))?
+				.to_string();
+			*path = expanded.into();
+		}
 
 		if let Some(socket) = &self.stats.socket {
 			let path = shellexpand::full(&socket.to_string_lossy())
@@ -170,7 +265,11 @@ impl Default for Config {
 			stream: Default::default(),
 			applications: vec![ApplicationConfig {
 				title: "Steam".to_string(),
-				command: vec!["/usr/bin/steam".to_string(), "steam://open/bigpicture".to_string()],
+				command: vec![
+					"/usr/bin/steam".to_string(),
+					"-steamos3".to_string(),
+					"steam://open/bigpicture".to_string(),
+				],
 				boxart: None,
 				steam_integration: true,
 				..Default::default()
@@ -179,6 +278,7 @@ impl Default for Config {
 				library: "$HOME/.local/share/Steam".into(),
 				command: vec![
 					"/usr/bin/steam".to_string(),
+					"-steamos3".to_string(),
 					"-bigpicture".to_string(),
 					"steam://rungameid/{game_id}".to_string(),
 				],
@@ -188,12 +288,19 @@ impl Default for Config {
 				stderr: None,
 				launch_timeout_secs: 2,
 				env: Default::default(),
+				profile: None,
 			})],
 			compositor: CompositorConfig::default(),
 			inhibit_sleep: true,
+			allow_sleep: true,
+			allow_restart_shutdown: true,
+			files: Default::default(),
+			dvr: Default::default(),
+			usb: Default::default(),
 			stats: StatsConfig::default(),
 			hidden_applications: Vec::new(),
 			ui: UiConfig::default(),
+			sandbox: SandboxConfig::default(),
 		}
 	}
 }

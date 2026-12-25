@@ -5,12 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
 <title>Moonshine</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="theme-color" content="#0d0a22">
 <link rel="stylesheet" href="/app.css">
-<script src="/app.js" defer></script>
+<script type="module" src="/app/main.js"></script>
 </head>
 <body>
 <header class="mast">
   <img src="/banner.png" alt="Pixel-art wizard holding a potion and a staff under a full moon">
+  <canvas class="mast-fx" id="mast-fx" width="160" height="72" aria-hidden="true"></canvas>
   <div class="mast-inner">
     <div class="wordmark">moonshine</div>
     <div class="host-line">
@@ -30,6 +38,7 @@
 
 <div class="shell">
   <nav class="rail" aria-label="Pages">
+    <a href="/play" class="rail-play" id="play" hidden title="Stream an application to this browser"><svg viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="4" y="2" width="2" height="12"/><rect x="6" y="3" width="2" height="10"/><rect x="8" y="4" width="2" height="8"/><rect x="10" y="5" width="2" height="6"/><rect x="12" y="7" width="1" height="2"/></svg>Play</a>
     <a href="#home" data-page="home">Home <span class="count warn" id="nav-health" hidden>0</span></a>
     <a href="#clients" data-page="clients">Clients <span class="count info" id="nav-pair" hidden>0</span></a>
     <a href="#apps" data-page="apps">Applications</a>
