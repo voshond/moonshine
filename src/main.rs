@@ -300,13 +300,16 @@ impl Moonshine {
 		let session_manager = SessionManager::new(
 			SessionSettings::from(&config),
 			config.address.clone(),
-			"moonshine",
+			&config.session_name,
 			gpu,
 			shutdown.clone(),
 		)?;
 		session_manager.set_dvr(moonshine::dvr::Dvr::new(config.dvr.clone()));
 		session_manager.set_usb(moonshine::usb::UsbHost::new(config.usb.clone()));
-		let client_manager = ClientManager::new(cert.clone(), pkey.clone())?;
+		let state_file = config
+			.state_file_path()
+			.ok_or_else(|| tracing::error!("Failed to get data directory."))?;
+		let client_manager = ClientManager::new(cert.clone(), pkey.clone(), state_file)?;
 		if let Some(path) = &config.stats.socket {
 			moonshine::stats_socket::spawn(path.clone(), &session_manager, shutdown.clone())?;
 		}

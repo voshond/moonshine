@@ -63,14 +63,6 @@ pub struct PersistentState {
 }
 
 impl PersistentState {
-	pub(crate) fn new() -> Result<Self, ()> {
-		let path = dirs::data_dir()
-			.ok_or_else(|| tracing::error!("Failed to get data directory."))?
-			.join("moonshine")
-			.join("state.toml");
-		Self::load(path)
-	}
-
 	/// The state in the file at `path`, or a new state when it does not exist.
 	pub(crate) fn load(path: PathBuf) -> Result<Self, ()> {
 		let data = if path.exists() {
@@ -94,6 +86,11 @@ impl PersistentState {
 		state.save()?;
 
 		Ok(state)
+	}
+
+	/// The file `name` in the folder of the state file, for what else this instance keeps.
+	pub(crate) fn sibling(&self, name: &str) -> PathBuf {
+		self.path.with_file_name(name)
 	}
 
 	pub fn get_uuid(&self) -> Result<String, ()> {

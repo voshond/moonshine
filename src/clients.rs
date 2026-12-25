@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::RwLock;
@@ -258,8 +259,13 @@ pub(crate) enum PakeRequestError {
 }
 
 impl ClientManager {
-	pub fn new(server_cert_pem: String, server_private_key_pem: String) -> Result<Self, ()> {
-		Self::with_state(server_cert_pem, server_private_key_pem, PersistentState::new()?)
+	/// A client manager that keeps its state in `state_file`.
+	pub fn new(server_cert_pem: String, server_private_key_pem: String, state_file: PathBuf) -> Result<Self, ()> {
+		Self::with_state(
+			server_cert_pem,
+			server_private_key_pem,
+			PersistentState::load(state_file)?,
+		)
 	}
 
 	fn with_state(server_cert_pem: String, server_private_key_pem: String, state: PersistentState) -> Result<Self, ()> {

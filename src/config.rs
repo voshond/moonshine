@@ -23,6 +23,18 @@ pub struct Config {
 	/// Use IPv4 (eg. `0.0.0.0`) for IPv4-only, or IPv6 (eg. `::`) for dual-stack (IPv4 + IPv6).
 	pub address: String,
 
+	/// The file that keeps the host's id and its paired devices.
+	///
+	/// Without it, Moonshine uses `state.toml` in its data folder (`~/.local/share/moonshine`).
+	/// Each instance on one computer needs its own file.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub state_file: Option<PathBuf>,
+
+	/// Names the session's systemd unit (`<session_name>-session.service`) and its folder in
+	/// `$XDG_RUNTIME_DIR`. Each instance on one computer needs its own name.
+	#[serde(default = "default_session_name", skip_serializing_if = "is_default_session_name")]
+	pub session_name: String,
+
 	/// Configuration for the webserver.
 	pub webserver: WebserverConfig,
 
@@ -158,6 +170,14 @@ impl Default for UiConfig {
 	}
 }
 
+fn default_session_name() -> String {
+	"moonshine".to_string()
+}
+
+fn is_default_session_name(name: &String) -> bool {
+	*name == default_session_name()
+}
+
 fn default_inhibit_sleep() -> bool {
 	true
 }
@@ -243,6 +263,13 @@ impl Config {
 			*path = expanded.into();
 		}
 
+		if let Some(state_file) = &self.state_file {
+			let path = shellexpand::full(&state_file.to_string_lossy())
+				.map_err(|e| tracing::warn!("Failed to expand state file path: {e}"))?
+				.to_string();
+			self.state_file = Some(path.into());
+		}
+
 		if let Some(socket) = &self.stats.socket {
 			let path = shellexpand::full(&socket.to_string_lossy())
 				.map_err(|e| tracing::warn!("Failed to expand statistics socket path: {e}"))?
@@ -251,6 +278,14 @@ impl Config {
 		}
 
 		Ok(())
+	}
+
+	/// The file that keeps the state: `state_file`, or `state.toml` in Moonshine's data folder.
+	/// `None` when there is no data folder.
+	pub fn state_file_path(&self) -> Option<PathBuf> {
+		self.state_file
+			.clone()
+			.or_else(|| dirs::data_dir().map(|dir| dir.join("moonshine").join("state.toml")))
 	}
 }
 
@@ -261,6 +296,8 @@ impl Default for Config {
 			// IPv4-only by default; set to `::` to bind dual-stack (the webserver
 			// disables IPV6_V6ONLY, so that single address covers both).
 			address: "0.0.0.0".to_string(),
+			state_file: None,
+			session_name: default_session_name(),
 			webserver: Default::default(),
 			stream: Default::default(),
 			applications: vec![ApplicationConfig {
@@ -302,5 +339,40 @@ impl Default for Config {
 			ui: UiConfig::default(),
 			sandbox: SandboxConfig::default(),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn an_instance_has_its_own_state_and_session() {
+		let mut config = Config {
+			state_file: Some("$HOME/vii/state.toml".into()),
+			session_name: "moonshine-vii".to_string(),
+			..Default::default()
+		};
+		let written = toml::to_string_pretty(&config).unwrap();
+		let read: Config = toml::from_str(&written).unwrap();
+		assert_eq!(read.state_file, config.state_file);
+		assert_eq!(read.session_name, "moonshine-vii");
+
+		config.resolve_paths().unwrap();
+		let home = PathBuf::from(std::env::var("HOME").unwrap());
+		assert_eq!(config.state_file_path(), Some(home.join("vii/state.toml")));
+	}
+
+	#[test]
+	fn the_default_instance_keeps_its_state_and_session() {
+		let written = toml::to_string_pretty(&Config::default()).unwrap();
+		assert!(!written.contains("state_file") && !written.contains("session_name"));
+
+		let config: Config = toml::from_str(&written).unwrap();
+		assert_eq!(config.session_name, "moonshine");
+		assert_eq!(
+			config.state_file_path(),
+			dirs::data_dir().map(|dir| dir.join("moonshine/state.toml"))
+		);
 	}
 }
