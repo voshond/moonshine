@@ -30,6 +30,7 @@ See the [Configuration](README.md#configuration) section of the README for the c
   - [Run commands on the host from a client](#run-commands-on-the-host-from-a-client)
   - [Run a desktop environment for a full remote desktop](#run-a-desktop-environment-for-a-full-remote-desktop)
   - [Limit the stream of one application](#limit-the-stream-of-one-application)
+  - [Run several instances on one computer](#run-several-instances-on-one-computer)
 - **Troubleshooting and tools**
   - [Debug a failing application](#debug-a-failing-application)
   - [Watch per-frame timings from another program](#watch-per-frame-timings-from-another-program)
@@ -506,6 +507,47 @@ Each limit is optional.
 
 Moonshine applies the limits to each client, whatever the client asks for.
 Nightjar shows them under the game as "Overridden on PC for this game".
+
+### Run several instances on one computer
+
+#### How to
+
+Give each extra instance its own configuration file, with its own name, state file, session name, certificate and ports. For example `~/.config/moonshine/config-second.toml`:
+
+```toml
+name = "second"
+state_file = "$HOME/.local/share/moonshine/second/state.toml"
+session_name = "moonshine-second"
+
+[webserver]
+port = 48189
+port_https = 48184
+certificate = "$HOME/.config/moonshine/second/cert.pem"
+private_key = "$HOME/.config/moonshine/second/key.pem"
+
+[stream]
+port = 48210
+
+[stream.video]
+port = 48198
+
+[stream.audio]
+port = 48200
+
+[stream.control]
+port = 48199
+
+[ui]
+port = 48190
+```
+
+Copy the packaged `moonshine@.service` to a unit of another name, such as `moonshine-second@.service`, and change the configuration file in its `ExecStart`. Keep `Delegate=yes` and `DelegateSubgroup=main`.
+
+#### Details
+
+`state_file` keeps the host's id and its paired devices, and the profiles that Nightjar syncs are in `hub.json` next to it. Instances with the same file look like one computer to a client, and they overwrite each other's pairings.
+`session_name` names the systemd unit of the running application and the folder of its sound sockets. When a session starts, it stops a unit with the same name, so instances with the same name stop each other's applications.
+Without these settings, Moonshine uses `~/.local/share/moonshine/state.toml` and `moonshine`.
 
 ## Troubleshooting and tools
 
